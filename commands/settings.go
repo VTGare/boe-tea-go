@@ -151,6 +151,26 @@ func findRepostMode(m store.RepostMode) (repostMode, bool) {
 	return repostMode{}, false
 }
 
+type repostScope struct {
+	scope store.RepostScope
+	label string
+	hint  string
+}
+
+var repostScopes = []repostScope{
+	{store.RepostScopeChannel, "Channel", "Check reposts within each channel"},
+	{store.RepostScopeServer, "Server", "Check reposts across the whole server"},
+}
+
+func findRepostScope(s store.RepostScope) (repostScope, bool) {
+	for _, rs := range repostScopes {
+		if rs.scope == s {
+			return rs, true
+		}
+	}
+	return repostScope{}, false
+}
+
 type ttlPreset struct {
 	name, value string
 	ttl         time.Duration
@@ -259,8 +279,8 @@ func applyToggle(g *store.Guild, t toggle, on bool) settingChange {
 	return c
 }
 
-// applyReposts changes the mode and/or TTL; empty values keep the current one.
-func applyReposts(g *store.Guild, mode, ttl string) (settingChange, error) {
+// applyReposts changes mode, scope and/or TTL; empty values keep the current one.
+func applyReposts(g *store.Guild, mode, scope, ttl string) (settingChange, error) {
 	before := g.Repost
 
 	if mode != "" {
@@ -268,6 +288,13 @@ func applyReposts(g *store.Guild, mode, ttl string) (settingChange, error) {
 			return settingChange{}, gumi.Errorf("Unknown repost mode `%s`.", mode)
 		}
 		g.Repost.Mode = store.RepostMode(mode)
+	}
+
+	if scope != "" {
+		if _, ok := findRepostScope(store.RepostScope(scope)); !ok {
+			return settingChange{}, gumi.Errorf("Unknown repost scope `%s`.", scope)
+		}
+		g.Repost.Scope = store.RepostScope(scope)
 	}
 
 	if ttl != "" {
@@ -280,7 +307,8 @@ func applyReposts(g *store.Guild, mode, ttl string) (settingChange, error) {
 
 	describe := func(r store.Repost) string {
 		m, _ := findRepostMode(r.Mode)
-		return m.label + ", " + formatTTL(r.TTL)
+		s, _ := findRepostScope(r.EffectiveScope())
+		return m.label + ", per " + strings.ToLower(s.label) + ", " + formatTTL(r.TTL)
 	}
 
 	m, _ := findRepostMode(g.Repost.Mode)
@@ -311,6 +339,11 @@ func setCommand(b *bot.Bot, spec *settingsSpec) *gumi.Command {
 	modeChoices := make([]gumi.Choice, 0, len(repostModes))
 	for _, m := range repostModes {
 		modeChoices = append(modeChoices, gumi.Choice{Name: m.label, Value: string(m.mode)})
+	}
+
+	scopeChoices := make([]gumi.Choice, 0, len(repostScopes))
+	for _, s := range repostScopes {
+		scopeChoices = append(scopeChoices, gumi.Choice{Name: s.label, Value: string(s.scope)})
 	}
 
 	ttlChoices := make([]gumi.Choice, 0, len(ttlPresets))
@@ -352,11 +385,12 @@ func setCommand(b *bot.Bot, spec *settingsSpec) *gumi.Command {
 			Options: []*gumi.Option{
 				gumi.String("mode", "What to do with reposts").Require().WithChoices(modeChoices...),
 				gumi.String("remember", "How long links count towards reposts").WithChoices(ttlChoices...),
+				gumi.String("scope", "Whether reposts are checked per channel or server-wide").WithChoices(scopeChoices...),
 			},
-			Examples: []string{"set reposts strict 3d"},
+			Examples: []string{"set reposts strict 3d server"},
 			Handler: func(ctx *gumi.Context) error {
 				return changeGuild(ctx, b, func(g *store.Guild) (settingChange, error) {
-					return applyReposts(g, ctx.Options.String("mode"), ctx.Options.String("remember"))
+					return applyReposts(g, ctx.Options.String("mode"), ctx.Options.String("scope"), ctx.Options.String("remember"))
 				})
 			},
 		},

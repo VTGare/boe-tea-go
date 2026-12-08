@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/boe-tea-go/artworks/pixiv"
 	"github.com/VTGare/boe-tea-go/artworks/render"
 	"github.com/VTGare/boe-tea-go/artworks/twitter"
@@ -217,7 +218,7 @@ var _ = Describe("Imageless tweets", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sent).To(BeEmpty())
 		Expect(deps.fake.Complex).To(BeEmpty())
-		Expect(deps.detector.created()).To(BeEmpty())
+		Expect(deps.reposts.created()).To(BeEmpty())
 	})
 
 	It("serves imageless tweets from commands", func() {
@@ -315,16 +316,16 @@ var _ = Describe("Delivering artwork", func() {
 	})
 
 	It("records one bundle per artwork with its artwork ID", func() {
-		pages, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 			&stubArtwork{id: "b", images: 2},
 		), run, runOpts{})
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pages).To(HaveLen(3))
-		Expect(pages[0].info.ArtworkID).To(Equal("a"))
-		Expect(pages[1].info.ArtworkID).To(Equal("b"))
-		Expect(pages[2].info.ArtworkID).To(Equal("b"))
+		Expect(delivered.pages).To(HaveLen(3))
+		Expect(delivered.pages[0].info.ArtworkID).To(Equal("a"))
+		Expect(delivered.pages[1].info.ArtworkID).To(Equal("b"))
+		Expect(delivered.pages[2].info.ArtworkID).To(Equal("b"))
 		Expect(deps.fake.Complex).To(HaveLen(3))
 		Expect(deps.fake.Complex[0].ChannelID).To(Equal(testChannelID))
 	})
@@ -332,31 +333,31 @@ var _ = Describe("Delivering artwork", func() {
 	It("drops every message when the sender skips", func() {
 		deps.fake.Skip = true
 
-		pages, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 		), run, runOpts{})
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pages).To(BeEmpty())
+		Expect(delivered.pages).To(BeEmpty())
 		Expect(deps.fake.Complex).To(BeEmpty())
 	})
 
 	It("joins send failures instead of swallowing them", func() {
 		deps.fake.SendErr = errors.New("boom")
 
-		pages, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 		), run, runOpts{})
 
 		Expect(err).To(HaveOccurred())
-		Expect(pages).To(BeEmpty())
+		Expect(delivered.pages).To(BeEmpty())
 	})
 
 	It("adds bookmark reactions in finalize when the guild wants them", func() {
 		guild.Posting.Reactions = true
 		defer func() { guild.Posting.Reactions = false }()
 
-		pages, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 		), run, runOpts{})
 
@@ -365,7 +366,7 @@ var _ = Describe("Delivering artwork", func() {
 
 		fetched := fetchResults{items: testItems(&stubArtwork{id: "a", images: 1})}
 
-		Expect(poster.finalize(run, guild, pages, fetched, runOpts{})).To(Succeed())
+		Expect(poster.finalize(run, guild, delivered.pages, fetched, runOpts{})).To(Succeed())
 		Expect(deps.fake.Reactions).To(HaveLen(2))
 	})
 
@@ -386,38 +387,118 @@ var _ = Describe("Repost notices", func() {
 		deps   *testDeps
 		guild  = &store.Guild{ID: testGuildID.String(), Repost: store.Repost{Mode: store.RepostStrict}}
 		run    = newTestRun()
-		reps   = []*repost.Repost{{ID: "a", URL: "https://example.com/a"}}
+		hits   = []repostHit{{
+			record: &repost.Record{
+				GuildID:   testGuildID.String(),
+				ChannelID: testChannelID.String(),
+				SourceKey: "stub:a",
+				URL:       "https://example.com/a",
+				MessageID: "999",
+				PostedAt:  time.Now().Add(-3 * time.Hour),
+				ExpiresAt: time.Now().Add(time.Hour),
+			},
+			providerLabel: "Stub",
+		}}
 	)
 
 	BeforeEach(func() {
 		poster, deps = newTestPoster()
-		_ = deps
 	})
 
-	It("deletes the original, sends the notice, and expires it", func() {
-		Expect(poster.notifyReposts(guild, run, reps, 1)).To(Succeed())
+	It("deletes the original, mentions the author, sends the notice, and expires it", func() {
+		Expect(poster.notifyReposts(guild, run, hits, 1)).To(Succeed())
 
 		Expect(deps.fake.Deleted).To(HaveLen(1))
 		Expect(deps.fake.Deleted[0].MessageID).To(Equal(testMessageID))
-		Expect(deps.fake.Embeds).To(HaveLen(1))
+		Expect(deps.fake.Complex).To(HaveLen(1))
+		Expect(deps.fake.Complex[0].Message.Content).To(Equal("<@401>"))
+		Expect(deps.fake.Complex[0].Message.MessageReference).To(BeNil())
+		Expect(deps.fake.Complex[0].Message.Embeds).To(HaveLen(1))
+		embed := deps.fake.Complex[0].Message.Embeds[0]
+		Expect(embed.Title).To(BeEmpty())
+		Expect(embed.Footer).To(BeNil())
+		Expect(embed.Timestamp).To(BeNil())
+		Expect(embed.Description).To(ContainSubstring("**Already posted here**"))
+		Expect(embed.Description).To(ContainSubstring("\n-# "))
+		Expect(embed.Description).To(ContainSubstring("posted <t:"))
+		Expect(embed.Description).To(ContainSubstring("expires <t:"))
+		Expect(embed.Description).To(ContainSubstring("disappears in 15s"))
 		Expect(deps.fake.Expired).To(HaveLen(1))
 	})
 
-	It("keeps the original without delete permissions but still warns", func() {
-		deps.fake.GuildPerms = false
+	It("replies to the triggering message in notify mode", func() {
+		notifyGuild := &store.Guild{ID: testGuildID.String(), Repost: store.Repost{Mode: store.RepostNotify}}
 
-		Expect(poster.notifyReposts(guild, run, reps, 1)).To(Succeed())
+		Expect(poster.notifyReposts(notifyGuild, run, hits, 1)).To(Succeed())
 
 		Expect(deps.fake.Deleted).To(BeEmpty())
-		Expect(deps.fake.Embeds).To(HaveLen(1))
+		Expect(deps.fake.Complex).To(HaveLen(1))
+		Expect(deps.fake.Complex[0].Message.Content).To(BeEmpty())
+		Expect(deps.fake.Complex[0].Message.MessageReference).NotTo(BeNil())
+		Expect(*deps.fake.Complex[0].Message.MessageReference.MessageID).To(Equal(testMessageID))
 		Expect(deps.fake.Expired).To(HaveLen(1))
+	})
+
+	It("keeps the original and replies when channel ManageMessages is denied", func() {
+		deps.fake.DeniedPerms = discord.PermissionManageMessages
+
+		Expect(poster.notifyReposts(guild, run, hits, 1)).To(Succeed())
+
+		Expect(deps.fake.Deleted).To(BeEmpty())
+		Expect(deps.fake.Complex).To(HaveLen(1))
+		Expect(deps.fake.Complex[0].Message.MessageReference).NotTo(BeNil())
+		Expect(deps.fake.Expired).To(HaveLen(1))
+	})
+
+	It("shows the original channel when detected across channels in server scope", func() {
+		crossHit := []repostHit{{
+			record: &repost.Record{
+				GuildID:   testGuildID.String(),
+				ChannelID: crossChannel.String(),
+				SourceKey: "stub:a",
+				URL:       "https://example.com/a",
+				MessageID: "999",
+				ExpiresAt: time.Now().Add(time.Hour),
+			},
+			providerLabel: "Stub",
+		}}
+
+		Expect(poster.notifyReposts(guild, run, crossHit, 1)).To(Succeed())
+		Expect(deps.fake.Complex[0].Message.Embeds[0].Description).To(ContainSubstring("<#202>"))
+	})
+
+	It("shows per-item expiry and stays under Discord limits with more than 25 reposts", func() {
+		many := make([]repostHit, 40)
+		for i := range many {
+			many[i] = repostHit{
+				record: &repost.Record{
+					GuildID:   testGuildID.String(),
+					ChannelID: testChannelID.String(),
+					SourceKey: "stub:" + strconv.Itoa(i),
+					URL:       "https://example.com/very-long-artwork-url-segment/" + strconv.Itoa(i),
+					MessageID: "999",
+					PostedAt:  time.Now().Add(-time.Hour),
+					ExpiresAt: time.Now().Add(time.Duration(i+1) * time.Hour),
+				},
+				providerLabel: "Stub",
+			}
+		}
+
+		embed := buildRepostEmbed(testChannelID, many, true)
+		Expect(embed.Title).To(BeEmpty())
+		Expect(embed.Fields).To(BeEmpty())
+		Expect(embed.Description).To(HavePrefix("**40 reposts detected**\n1. "))
+		Expect(embed.Description).To(ContainSubstring("expires <t:"))
+		Expect(embed.Description).To(ContainSubstring("… and "))
+		Expect(embed.Description).To(HaveSuffix("\n-# Disappears in 15s"))
+		Expect(len(embed.Description)).To(BeNumerically("<=", maxEmbedDescChars))
 	})
 
 	It("does nothing without reposts", func() {
 		Expect(poster.notifyReposts(guild, run, nil, 0)).To(Succeed())
 
 		Expect(deps.fake.Deleted).To(BeEmpty())
-		Expect(deps.fake.Embeds).To(BeEmpty())
+		Expect(deps.fake.Complex).To(BeEmpty())
 		Expect(deps.fake.Expired).To(BeEmpty())
 	})
 })
@@ -537,7 +618,9 @@ var _ = Describe("Sending posts", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sent).To(HaveLen(1))
 		Expect(sent[0].ArtworkID).To(Equal("a"))
-		Expect(deps.detector.created()).To(HaveLen(1))
+		Expect(deps.reposts.created()).To(HaveLen(1))
+		Expect(deps.reposts.created()[0].SourceKey).To(Equal("stub:a"))
+		Expect(deps.reposts.created()[0].MessageID).To(Equal(testMessageID.String()))
 	})
 
 	It("stays silent for ignored users outside commands", func() {
@@ -603,7 +686,7 @@ var _ = Describe("Sending posts", func() {
 		Expect(sent[0].ArtworkID).To(Equal("a"))
 		Expect(deps.fake.Complex).To(HaveLen(1))
 		Expect(deps.fake.Complex[0].ChannelID).To(Equal(snowflake.ID(901)))
-		Expect(deps.detector.created()).To(BeEmpty())
+		Expect(deps.reposts.created()).To(BeEmpty())
 	})
 })
 
@@ -626,7 +709,10 @@ var _ = Describe("Failed renders", func() {
 	})
 
 	It("aborts Send without side effects", func() {
-		deps.detector.found[testChannelID.String()+"\x00poison"] = &repost.Repost{ID: "poison", URL: "https://example.com/poison"}
+		deps.reposts.seed(repost.Record{
+			GuildID: testGuildID.String(), ChannelID: testChannelID.String(),
+			SourceKey: "stub:poison", URL: "https://example.com/poison", MessageID: "999",
+		})
 		deps.guilds.guild.Repost.Mode = store.RepostNotify
 		deps.guilds.guild.Posting.Crosspost = true
 		deps.users.user.Groups = []*store.Group{{Name: "g", Parent: testChannelID.String(), Children: []string{crossChannel.String()}}}
@@ -642,6 +728,15 @@ var _ = Describe("Failed renders", func() {
 		Expect(deps.fake.Embeds).To(BeEmpty())
 		Expect(deps.fake.Reactions).To(BeEmpty())
 		Expect(deps.recorded).To(BeEmpty())
+		Expect(deps.reposts.created()).To(BeEmpty())
+	})
+
+	It("never records a repost when rendering fails", func() {
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/poison"))
+
+		Expect(err).To(HaveOccurred())
+		Expect(sent).To(BeEmpty())
+		Expect(deps.reposts.created()).To(BeEmpty())
 	})
 
 	It("aborts one crosspost channel without touching the rest", func() {
@@ -663,7 +758,6 @@ var _ = Describe("Recording reposts", func() {
 		poster   *Poster
 		deps     *testDeps
 		provider *stubProvider
-		guild    = &store.Guild{ID: testGuildID.String(), Posting: store.Posting{Limit: 10}, Repost: store.Repost{Mode: store.RepostNotify}}
 	)
 
 	BeforeEach(func() {
@@ -681,65 +775,224 @@ var _ = Describe("Recording reposts", func() {
 		deps.match = matchProvider(provider)
 	})
 
-	It("records a repost only for successful fetches", func() {
-		results, err := poster.fetch(context.Background(), guild, testChannelID,
-			[]string{"https://example.com/good", "https://example.com/bad"}, runOpts{messageID: testMessageID})
+	It("records a repost only for successful fetches and deliveries", func() {
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/good", "https://example.com/bad"))
 
 		Expect(err).To(HaveOccurred())
-		Expect(results.items).To(HaveLen(1))
-		Expect(results.items[0].artwork.ID()).To(Equal("good"))
-		Expect(deps.detector.created()).To(HaveLen(1))
-		Expect(deps.detector.created()[0].ID).To(Equal("good"))
+		Expect(sent).To(HaveLen(1))
+		Expect(deps.reposts.created()).To(HaveLen(1))
+		Expect(deps.reposts.created()[0].SourceKey).To(Equal("stub:good"))
+		Expect(deps.reposts.created()[0].MessageID).To(Equal(testMessageID.String()))
 	})
 
 	It("never records a repost when every fetch fails", func() {
-		_, err := poster.fetch(context.Background(), guild, testChannelID,
-			[]string{"https://example.com/bad"}, runOpts{messageID: testMessageID})
+		_, err := poster.Send(context.Background(), newTestRun("https://example.com/bad"))
 
 		Expect(err).To(HaveOccurred())
-		Expect(deps.detector.created()).To(BeEmpty())
+		Expect(deps.reposts.created()).To(BeEmpty())
+	})
+
+	It("never records a repost when sending is skipped", func() {
+		deps.fake.Skip = true
+
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/good"))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(BeEmpty())
+		Expect(deps.reposts.created()).To(BeEmpty())
 	})
 
 	It("keeps reporting known reposts without re-recording them", func() {
-		deps.detector.found[testChannelID.String()+"\x00good"] = &repost.Repost{ID: "good", URL: "https://example.com/good"}
+		deps.reposts.seed(repost.Record{
+			GuildID: testGuildID.String(), ChannelID: testChannelID.String(),
+			SourceKey: "stub:good", URL: "https://example.com/good", MessageID: "999",
+		})
 
-		results, err := poster.fetch(context.Background(), guild, testChannelID,
-			[]string{"https://example.com/good"}, runOpts{messageID: testMessageID})
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/good"))
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(results.items).To(HaveLen(1))
-		Expect(results.reposts).To(HaveLen(1))
-		Expect(deps.detector.created()).To(BeEmpty())
+		Expect(sent).To(HaveLen(1))
+		Expect(deps.reposts.created()).To(BeEmpty())
+		// 1 artwork embed + 1 repost notice.
+		Expect(deps.fake.Complex).To(HaveLen(2))
+		Expect(deps.fake.Complex[1].Message.Embeds[0].Description).To(ContainSubstring("**Already posted here**"))
 	})
 
 	It("records reposts for disabled providers without fetching", func() {
-		disabled := *guild
-		disabled.DisabledProviders = []string{"stub"}
+		deps.guilds.guild.DisabledProviders = []string{"stub"}
 
-		results, err := poster.fetch(context.Background(), &disabled, testChannelID,
-			[]string{"https://example.com/good"}, runOpts{messageID: testMessageID})
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/good"))
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(results.items).To(BeEmpty())
-		Expect(results.reposts).To(BeEmpty())
+		Expect(sent).To(BeEmpty())
 		Expect(provider.findCalls()).To(BeEmpty())
-		Expect(deps.detector.created()).To(HaveLen(1))
-		Expect(deps.detector.created()[0].ID).To(Equal("good"))
+		Expect(deps.reposts.created()).To(HaveLen(1))
+		Expect(deps.reposts.created()[0].SourceKey).To(Equal("stub:good"))
+		Expect(deps.reposts.created()[0].MessageID).To(Equal(testMessageID.String()))
 	})
 
 	It("reports known reposts for disabled providers without fetching", func() {
-		disabled := *guild
-		disabled.DisabledProviders = []string{"stub"}
-		deps.detector.found[testChannelID.String()+"\x00good"] = &repost.Repost{ID: "good", URL: "https://example.com/good"}
+		deps.guilds.guild.DisabledProviders = []string{"stub"}
+		deps.reposts.seed(repost.Record{
+			GuildID: testGuildID.String(), ChannelID: testChannelID.String(),
+			SourceKey: "stub:good", URL: "https://example.com/good", MessageID: "999",
+		})
 
-		results, err := poster.fetch(context.Background(), &disabled, testChannelID,
-			[]string{"https://example.com/good"}, runOpts{messageID: testMessageID})
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/good"))
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(results.items).To(BeEmpty())
-		Expect(results.reposts).To(HaveLen(1))
+		Expect(sent).To(BeEmpty())
 		Expect(provider.findCalls()).To(BeEmpty())
-		Expect(deps.detector.created()).To(BeEmpty())
+		Expect(deps.reposts.created()).To(BeEmpty())
+		Expect(deps.fake.Complex).To(HaveLen(1))
+		Expect(deps.fake.Complex[0].Message.Embeds[0].Description).To(ContainSubstring("**Already posted here**"))
+	})
+
+	It("records single-image tweets even when SkipFirstTweet drops the bot embed", func() {
+		deps.guilds.guild.Posting.SkipFirstTweet = true
+		deps.match = matchProvider(&twitterStubProvider{
+			art: &twitter.Artwork{FullName: "artist", Photos: []string{"https://example.com/1.png"}},
+		})
+
+		sent, err := poster.Send(context.Background(), newTestRun("https://x.com/a/status/tweet"))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(BeEmpty())
+		Expect(deps.reposts.created()).To(HaveLen(1))
+		Expect(deps.reposts.created()[0].SourceKey).To(Equal("twitter:tweet"))
+		Expect(deps.reposts.created()[0].MessageID).To(Equal(testMessageID.String()))
+	})
+
+	It("keeps source keys aligned when an earlier bundle is dropped by SkipFirstTweet", func() {
+		deps.guilds.guild.Posting.SkipFirstTweet = true
+		tw := &twitterStubProvider{
+			art: &twitter.Artwork{FullName: "artist", Photos: []string{"https://example.com/1.png"}},
+		}
+		deps.match = func(url string) (string, artworks.Provider) {
+			if url == "https://x.com/a/status/tweet" {
+				id, _ := tw.Match(url)
+
+				return id, tw
+			}
+			if id, ok := provider.Match(url); ok {
+				return id, provider
+			}
+			return "", nil
+		}
+
+		sent, err := poster.Send(context.Background(), newTestRun("https://x.com/a/status/tweet", "https://example.com/good"))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(deps.reposts.created()).To(HaveLen(2))
+		Expect(deps.reposts.created()[0].SourceKey).To(Equal("twitter:tweet"))
+		Expect(deps.reposts.created()[1].SourceKey).To(Equal("stub:good"))
+	})
+
+	It("records the sent bot message ID for slash /share interactions", func() {
+		run := newTestRun("https://example.com/good")
+		run.IsCommand = true
+		run.IsInteraction = true
+		run.MessageID = 999999 // synthetic interaction ID, not a message
+
+		sent, err := poster.Send(context.Background(), run)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(deps.reposts.created()).To(HaveLen(1))
+		Expect(deps.reposts.created()[0].MessageID).To(Equal(sent[0].MessageID))
+		Expect(deps.reposts.created()[0].MessageID).NotTo(Equal("999999"))
+	})
+
+	It("records the target message and guild IDs for crossposts", func() {
+		deps.guilds.guild = &store.Guild{
+			ID:      crossGuildID.String(),
+			Posting: store.Posting{Limit: 10, Crosspost: true},
+			Repost:  store.Repost{Mode: store.RepostNotify, Scope: store.RepostScopeChannel, TTL: time.Hour},
+		}
+		deps.fake.ChannelGuilds = map[snowflake.ID]snowflake.ID{crossChannel: crossGuildID}
+		deps.fake.Members = map[sender.MemberKey]bool{{GuildID: crossGuildID, UserID: testAuthorID}: true}
+
+		sent, err := poster.Crosspost(context.Background(), newTestRun("https://example.com/good"), testAuthorID, crosspostGroup(crossChannel))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(deps.reposts.created()).To(HaveLen(1))
+		Expect(deps.reposts.created()[0].GuildID).To(Equal(crossGuildID.String()))
+		Expect(deps.reposts.created()[0].ChannelID).To(Equal(crossChannel.String()))
+		Expect(deps.reposts.created()[0].MessageID).To(Equal(sent[0].MessageID))
+		Expect(deps.reposts.created()[0].MessageID).NotTo(Equal(testMessageID.String()))
+	})
+
+	It("keeps providers with the same numeric ID separate", func() {
+		p1 := &stubProvider{
+			info: artworks.Info{Key: "twitter", Label: "Twitter"},
+			ids:  map[string]string{"https://x.com/a/status/123": "123"},
+			arts: map[string]*stubArtwork{"123": {id: "123", images: 1}},
+		}
+		p2 := &stubProvider{
+			info: artworks.Info{Key: "pixiv", Label: "Pixiv"},
+			ids:  map[string]string{"https://pixiv.net/artworks/123": "123"},
+			arts: map[string]*stubArtwork{"123": {id: "123", images: 1}},
+		}
+		deps.match = func(url string) (string, artworks.Provider) {
+			if id, ok := p1.Match(url); ok {
+				return id, p1
+			}
+			if id, ok := p2.Match(url); ok {
+				return id, p2
+			}
+			return "", nil
+		}
+
+		sent, err := poster.Send(context.Background(), newTestRun("https://x.com/a/status/123", "https://pixiv.net/artworks/123"))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(2))
+		Expect(deps.reposts.created()).To(HaveLen(2))
+		Expect(deps.reposts.created()[0].SourceKey).To(Equal("twitter:123"))
+		Expect(deps.reposts.created()[1].SourceKey).To(Equal("pixiv:123"))
+	})
+
+	It("notifies when a concurrent post wins the Record race", func() {
+		deps.reposts.raceHit = &repost.Record{
+			GuildID:   testGuildID.String(),
+			ChannelID: testChannelID.String(),
+			SourceKey: "stub:good",
+			URL:       "https://example.com/good",
+			MessageID: "777",
+			ExpiresAt: time.Now().Add(time.Hour),
+		}
+
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/good"))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(deps.fake.Complex).To(HaveLen(2))
+		Expect(deps.fake.Complex[1].Message.Embeds[0].Description).To(ContainSubstring("**Already posted here**"))
+		Expect(deps.fake.Complex[1].Message.Embeds[0].Description).To(ContainSubstring("/777"))
+	})
+
+	It("checks strict reposts before deferring /share", func() {
+		deps.guilds.guild.Repost.Mode = store.RepostStrict
+		deps.reposts.seed(repost.Record{
+			GuildID:   testGuildID.String(),
+			ChannelID: testChannelID.String(),
+			SourceKey: "stub:good",
+			URL:       "https://example.com/good",
+			MessageID: "777",
+		})
+
+		embed, blocked := poster.CheckStrictRepost(context.Background(), testGuildID, testChannelID, "https://example.com/good")
+		Expect(blocked).To(BeTrue())
+		Expect(embed.Description).To(ContainSubstring("**Already posted here**"))
+		Expect(embed.Description).NotTo(ContainSubstring("disappears in 15s"))
+		Expect(embed.Footer).To(BeNil())
+		Expect(provider.findCalls()).To(BeEmpty())
+
+		deps.guilds.guild.Repost.Mode = store.RepostNotify
+		_, blocked = poster.CheckStrictRepost(context.Background(), testGuildID, testChannelID, "https://example.com/good")
+		Expect(blocked).To(BeFalse())
 	})
 })
 

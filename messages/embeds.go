@@ -6,7 +6,6 @@ type EmbedType int
 
 const (
 	artworkSearchWarning EmbedType = iota
-	repost
 	about
 	sauce
 	bookmarkAdded
@@ -28,12 +27,6 @@ type BaseEmbed struct {
 type CommandHelp struct {
 	Usage   string
 	Example string
-}
-
-type Repost struct {
-	Title           string
-	OriginalMessage string
-	Expires         string
 }
 
 type About struct {
@@ -76,12 +69,6 @@ var embeds = map[Language]map[EmbedType]any{
 		artworkSearchWarning: &BaseEmbed{
 			Title:       "⚠ Warning!",
 			Description: "Boe Tea's artworks database __may contain not safe for work results__, **there's no good way to filter them.** Use controls below to skip this warning.",
-		},
-
-		repost: &Repost{
-			Title:           "Repost detected",
-			OriginalMessage: "Jump to original message.",
-			Expires:         "Expires",
 		},
 
 		about: &About{
@@ -134,10 +121,6 @@ func SearchWarningEmbed() *BaseEmbed {
 
 func AboutEmbed() *About {
 	return embedByType[About](English, about)
-}
-
-func RepostEmbed() *Repost {
-	return embedByType[Repost](English, repost)
 }
 
 func BookmarkAddedEmbed() *BaseEmbed {

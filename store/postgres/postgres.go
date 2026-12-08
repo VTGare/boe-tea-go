@@ -56,6 +56,10 @@ func (p *postgresStore) Init(ctx context.Context) error {
 	return nil
 }
 
+func (p *postgresStore) Pool() *pgxpool.Pool {
+	return p.pool
+}
+
 func (p *postgresStore) Close(_ context.Context) error {
 	p.pool.Close()
 

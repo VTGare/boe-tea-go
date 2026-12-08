@@ -68,7 +68,8 @@ type Posting struct {
 
 // Repost controls repost detection.
 type Repost struct {
-	Mode RepostMode `json:"mode" bson:"mode"`
+	Mode  RepostMode  `json:"mode" bson:"mode"`
+	Scope RepostScope `json:"scope" bson:"scope"`
 
 	// TTL is how long a posted link counts towards reposts.
 	TTL time.Duration `json:"ttl" bson:"ttl"`
@@ -83,6 +84,21 @@ const (
 	// RepostStrict also deletes the repost.
 	RepostStrict RepostMode = "strict"
 )
+
+type RepostScope string
+
+const (
+	RepostScopeChannel RepostScope = "channel"
+	RepostScopeServer  RepostScope = "server"
+)
+
+func (r Repost) EffectiveScope() RepostScope {
+	if r.Scope == RepostScopeServer {
+		return RepostScopeServer
+	}
+
+	return RepostScopeChannel
+}
 
 // Setting limits. Keep them in sync with the CHECK constraints in the
 // Postgres migrations.
@@ -148,7 +164,7 @@ func DefaultGuild(id string) *Guild {
 			Quotes:         true,
 			NSFWQuotes:     true,
 		},
-		Repost:            Repost{Mode: RepostNotify, TTL: 24 * time.Hour},
+		Repost:            Repost{Mode: RepostNotify, Scope: RepostScopeChannel, TTL: 24 * time.Hour},
 		DisabledProviders: make([]string, 0),
 		ArtChannels:       make([]string, 0),
 		CreatedAt:         now,

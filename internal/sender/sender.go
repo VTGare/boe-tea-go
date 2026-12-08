@@ -42,10 +42,6 @@ type Sender interface {
 	// channel.
 	HasChannelPerms(guildID, channelID snowflake.ID, permissions discord.Permissions) (bool, error)
 
-	// BotHasGuildPerms reports whether the bot itself holds a guild
-	// permission, used before deleting reposted messages.
-	BotHasGuildPerms(guildID snowflake.ID, permission discord.Permissions) (bool, error)
-
 	// Expire schedules a message for deletion after the given
 	// duration, defaulting to 15 seconds.
 	Expire(message *discord.Message, after ...time.Duration)

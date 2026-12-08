@@ -80,7 +80,6 @@ func artworksGroup(b *bot.Bot) []*gumi.Command {
 			Aliases:     []string{"pixiv", "twitter", "include", "shareinclude", "si"},
 			Description: "Shares an artwork from a URL, optionally picking which images to post.",
 			Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
-			Defer:       true,
 			Options: []*gumi.Option{
 				gumi.String("url", "Artwork URL").Require(),
 				gumi.String("images", `Images to post (or remove if "mode" is set to "Exclude"), e.g. 1, 3-5`).Greedy(),
@@ -234,8 +233,10 @@ func share(b *bot.Bot, defaultMode post.SkipMode) gumi.Handler {
 			mode = post.SkipModeExclude
 		}
 
+		rawURL := dgoutils.TrimmerRaw(ctx.Options.String("url"))
+
 		p := post.NewPoster(post.DepsFromBot(b))
-		run := post.RunFromMessage(runMessage(ctx), []string{dgoutils.TrimmerRaw(ctx.Options.String("url"))}, true)
+		run := post.RunFromMessage(runMessage(ctx), []string{rawURL}, true)
 		run.Skip = post.SkipFilter{Mode: mode, Indices: indices}
 		run.IsInteraction = ctx.IsInteraction()
 
@@ -247,6 +248,16 @@ func share(b *bot.Bot, defaultMode post.SkipMode) gumi.Handler {
 
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 30*time.Second)
 		defer cancel()
+
+		if ctx.IsInteraction() {
+			if embed, blocked := p.CheckStrictRepost(reqCtx, run.GuildID, run.ChannelID, rawURL); blocked {
+				return ctx.Reply(gumi.Embed(embed).Private())
+			}
+
+			if err := ctx.Defer(); err != nil {
+				return err
+			}
+		}
 
 		sent, err := p.Send(reqCtx, run)
 		post.CacheResult(b.EmbedCache, run.AuthorID, run.ChannelID, run.MessageID, sent)

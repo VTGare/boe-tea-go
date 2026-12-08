@@ -117,10 +117,13 @@ func (p *settingsPanel) apply(reqCtx context.Context, ctx *gumi.ComponentContext
 		applyToggle(guild, t, !t.get(guild))
 		return t.section, save(nil)
 	case "mode":
-		_, err := applyReposts(guild, value, "")
+		_, err := applyReposts(guild, value, "", "")
+		return "reposts", save(err)
+	case "scope":
+		_, err := applyReposts(guild, "", value, "")
 		return "reposts", save(err)
 	case "ttl":
-		_, err := applyReposts(guild, "", value)
+		_, err := applyReposts(guild, "", "", value)
 		return "reposts", save(err)
 	case "submit":
 		input := ctx.TextInput("value")
@@ -246,11 +249,13 @@ func (v *panelView) render(section string) *gumi.Response {
 		rows = append(buttonRows(buttons...), buttonRows(back)...)
 	case "reposts":
 		mode, _ := findRepostMode(v.guild.Repost.Mode)
+		scope, _ := findRepostScope(v.guild.Repost.EffectiveScope())
 		embed.Title = "Reposts"
-		embed.Description = "Catch artwork that was already posted in this server.\n\n" +
+		embed.Description = "Catch artwork that was already posted.\n\n" +
 			line("Mode", mode.label, mode.hint) + "\n\n" +
+			line("Scope", scope.label, scope.hint) + "\n\n" +
 			line("Remember links for", formatTTL(v.guild.Repost.TTL), "A link counts as a repost within this time")
-		rows = []discord.LayoutComponent{v.modeSelect(), v.ttlSelect()}
+		rows = []discord.LayoutComponent{v.modeSelect(), v.scopeSelect(), v.ttlSelect()}
 		rows = append(rows, buttonRows(back)...)
 	case "channels":
 		embed.Title = fmt.Sprintf("Art channels · %d", len(v.guild.ArtChannels))
@@ -272,8 +277,9 @@ func (v *panelView) renderHome(embed *discord.Embed) {
 	g := v.guild
 	p := g.Posting
 	mode, _ := findRepostMode(g.Repost.Mode)
+	scope, _ := findRepostScope(g.Repost.EffectiveScope())
 
-	reposts := "**" + mode.label + "** · links are remembered for " + formatTTL(g.Repost.TTL)
+	reposts := "**" + mode.label + "** · per " + strings.ToLower(scope.label) + " · links are remembered for " + formatTTL(g.Repost.TTL)
 	if g.Repost.Mode == store.RepostOff {
 		reposts = "**Off**\n-# When on, links are remembered for " + formatTTL(g.Repost.TTL)
 	}
@@ -356,6 +362,17 @@ func (v *panelView) modeSelect() discord.LayoutComponent {
 		})
 	}
 	return v.stringSelect("mode", "Repost mode", options)
+}
+
+func (v *panelView) scopeSelect() discord.LayoutComponent {
+	current := v.guild.Repost.EffectiveScope()
+	options := make([]discord.StringSelectMenuOption, 0, len(repostScopes))
+	for _, s := range repostScopes {
+		options = append(options, discord.StringSelectMenuOption{
+			Label: "Scope: " + s.label, Value: string(s.scope), Description: s.hint, Default: s.scope == current,
+		})
+	}
+	return v.stringSelect("scope", "Repost scope", options)
 }
 
 func (v *panelView) ttlSelect() discord.LayoutComponent {

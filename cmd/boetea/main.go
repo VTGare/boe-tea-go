@@ -36,18 +36,23 @@ import (
 	"github.com/disgoorg/disgo/sharding"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/getsentry/sentry-go"
+	"github.com/jackc/pgx/v5/pgxpool"
 	cache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 	"go.uber.org/zap/exp/zapslog"
 )
 
-func initStore(ctx context.Context, cfg *config.Config) (store.Store, error) {
+type poolProvider interface {
+	Pool() *pgxpool.Pool
+}
+
+func initStore(ctx context.Context, cfg *config.Config) (store.Store, repost.Store, error) {
 	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	resolved, err := cfg.StoreBackend()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var backend store.Store
@@ -56,12 +61,12 @@ func initStore(ctx context.Context, cfg *config.Config) (store.Store, error) {
 	case "postgres":
 		backend, err = postgres.New(connectCtx, resolved.Postgres.DSN)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	default:
 		backend, err = mongo.New(connectCtx, resolved.Mongo.URI, resolved.Mongo.Database)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -71,11 +76,19 @@ func initStore(ctx context.Context, cfg *config.Config) (store.Store, error) {
 	defer cancelInit()
 
 	if err := backend.Init(initCtx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	store := store.NewStatefulStore(backend, cache.New(30*time.Minute, 1*time.Hour))
-	return store, nil
+	var reposts repost.Store
+	if pg, ok := backend.(poolProvider); ok {
+		reposts = repost.NewPostgres(ctx, pg.Pool())
+	} else {
+		reposts = repost.NewMemory()
+	}
+
+	stateful := store.NewStatefulStore(backend, cache.New(30*time.Minute, 1*time.Hour))
+
+	return stateful, reposts, nil
 }
 
 func main() {
@@ -113,20 +126,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 
-	store, err := initStore(ctx, cfg)
+	st, reposts, err := initStore(ctx, cfg)
 	if err != nil {
 		log.Fatal(err)
-	}
-
-	var repostDetector repost.Detector
-	switch cfg.Repost.Type {
-	case "redis":
-		repostDetector, err = repost.NewRedis(cfg.Repost.RedisURI)
-		if err != nil {
-			log.Fatal(err)
-		}
-	default:
-		repostDetector = repost.NewMemory()
 	}
 
 	ownerID, err := configID(cfg.Discord.AuthorID)
@@ -144,8 +146,8 @@ func main() {
 		log.Fatal(err)
 	}
 
-	b := bot.New(cfg, client, store, log, repostDetector)
-	b.Sender = sender.NewDiscordSender(client, log)
+	b := bot.New(cfg, client, st, log, reposts)
+	b.Sender = sender.NewDiscordSender(ctx, client, log)
 
 	b.AddProvider(twitter.New())
 	b.AddProvider(deviant.New())

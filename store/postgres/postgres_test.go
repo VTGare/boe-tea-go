@@ -158,7 +158,7 @@ var _ = Describe("scanGuild", func() {
 	vals := []any{
 		"g", "bt!", 10, true, false, true, true, true, false,
 		[]string{"pixiv"},
-		"strict", 72 * time.Hour,
+		"strict", "server", 72 * time.Hour,
 		[]string{"c"},
 		now, now,
 	}
@@ -171,7 +171,7 @@ var _ = Describe("scanGuild", func() {
 		Expect(g.Posting).To(Equal(store.Posting{
 			Limit: 10, Tags: true, Crosspost: true, SkipFirstTweet: true, Quotes: true,
 		}))
-		Expect(g.Repost).To(Equal(store.Repost{Mode: store.RepostStrict, TTL: 72 * time.Hour}))
+		Expect(g.Repost).To(Equal(store.Repost{Mode: store.RepostStrict, Scope: store.RepostScopeServer, TTL: 72 * time.Hour}))
 		Expect(g.ProviderEnabled("pixiv")).To(BeFalse())
 		Expect(g.ProviderEnabled("twitter")).To(BeTrue())
 		Expect(g.ArtChannels).To(Equal([]string{"c"}))
@@ -187,6 +187,7 @@ var _ = Describe("scanGuild", func() {
 		Expect(values[0]).To(Equal("bt!"))
 		Expect(values[8]).To(Equal([]string{"pixiv"}))
 		Expect(values[9]).To(Equal("strict"))
+		Expect(values[10]).To(Equal("server"))
 	})
 
 	It("maps no rows to ErrGuildNotFound", func() {

@@ -8,18 +8,61 @@ import (
 
 var ErrNotFound = errors.New("repost not found")
 
-type Detector interface {
-	Find(ctx context.Context, channelID string, artworkID string) (*Repost, error)
-	Create(ctx context.Context, repost *Repost, duration time.Duration) error
-	Delete(ctx context.Context, channelID string, artworkID string) error
+type Scope string
+
+const (
+	ScopeChannel Scope = "channel"
+	ScopeServer  Scope = "server"
+)
+
+type Record struct {
+	GuildID   string
+	ChannelID string
+	SourceKey string
+	URL       string
+	MessageID string
+	PostedAt  time.Time
+	ExpiresAt time.Time
+}
+
+type Lookup struct {
+	GuildID   string
+	ChannelID string
+	SourceKey string
+	Scope     Scope
+	TTL       time.Duration
+}
+
+type Store interface {
+	Find(ctx context.Context, q Lookup) (*Record, error)
+	Record(ctx context.Context, r Record, scope Scope, ttl time.Duration) (*Record, bool, error)
+	DeleteByMessages(ctx context.Context, channelID string, messageIDs ...string) error
+	DeleteByChannel(ctx context.Context, channelID string) error
+	DeleteByGuild(ctx context.Context, guildID string) error
 	Close() error
 }
 
-type Repost struct {
-	ID        string `redis:"id"`
-	URL       string `redis:"url"`
-	GuildID   string `redis:"guild_id"`
-	ChannelID string `redis:"channel_id"`
-	MessageID string `redis:"message_id"`
-	ExpiresAt time.Time
+func normalizeScope(s Scope) Scope {
+	if s == ScopeServer {
+		return ScopeServer
+	}
+
+	return ScopeChannel
+}
+
+func effectiveExpiry(rec Record, ttl time.Duration) time.Time {
+	if ttl <= 0 {
+		return rec.ExpiresAt
+	}
+
+	limit := rec.PostedAt.Add(ttl)
+	if limit.Before(rec.ExpiresAt) {
+		return limit
+	}
+
+	return rec.ExpiresAt
+}
+
+func isActive(rec Record, now time.Time, ttl time.Duration) bool {
+	return effectiveExpiry(rec, ttl).After(now)
 }

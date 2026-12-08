@@ -1,6 +1,7 @@
 package sender
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ const (
 )
 
 type DiscordSender struct {
+	ctx    context.Context
 	client *bot.Client
 	log    *zap.SugaredLogger
 
@@ -28,12 +30,17 @@ type DiscordSender struct {
 	backoff time.Duration
 }
 
-func NewDiscordSender(client *bot.Client, log *zap.SugaredLogger) *DiscordSender {
+func NewDiscordSender(ctx context.Context, client *bot.Client, log *zap.SugaredLogger) *DiscordSender {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	if log == nil {
 		log = zap.NewNop().Sugar()
 	}
 
 	return &DiscordSender{
+		ctx:     ctx,
 		client:  client,
 		log:     log,
 		retries: defaultRetries,
@@ -152,20 +159,6 @@ func (d *DiscordSender) HasChannelPerms(guildID, channelID snowflake.ID, permiss
 	return d.channelPerms(channelID, permissions)
 }
 
-func (d *DiscordSender) BotHasGuildPerms(guildID snowflake.ID, permission discord.Permissions) (bool, error) {
-	// DMs have no guild permissions.
-	if guildID == 0 {
-		return false, nil
-	}
-
-	member, err := d.self(guildID)
-	if err != nil {
-		return false, err
-	}
-
-	return d.client.Caches.MemberPermissions(member).Has(permission), nil
-}
-
 func (d *DiscordSender) Expire(message *discord.Message, after ...time.Duration) {
 	if message == nil {
 		return
@@ -177,7 +170,14 @@ func (d *DiscordSender) Expire(message *discord.Message, after ...time.Duration)
 	}
 
 	go func() {
-		time.Sleep(wait)
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-timer.C:
+		}
 
 		if err := d.DeleteMessage(message.ChannelID, message.ID); err != nil {
 			d.log.With(
@@ -204,19 +204,6 @@ func (d *DiscordSender) channelPerms(channelID snowflake.ID, permissions discord
 	}
 
 	return d.client.Caches.MemberPermissionsInChannel(ch, member).Has(permissions), nil
-}
-
-func (d *DiscordSender) self(guildID snowflake.ID) (discord.Member, error) {
-	if member, ok := d.client.Caches.Member(guildID, d.client.ID()); ok {
-		return member, nil
-	}
-
-	member, err := d.client.Rest.GetMember(guildID, d.client.ID())
-	if err != nil {
-		return discord.Member{}, fmt.Errorf("failed to get bot member: %w", err)
-	}
-
-	return *member, nil
 }
 
 // retry repeats Discord's 5xx errors, which often pass on a second try.

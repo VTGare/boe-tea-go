@@ -37,7 +37,7 @@ type Bot struct {
 
 	Sengoku          *sengoku.Sengoku
 	ArtworkProviders []artworks.Provider
-	RepostDetector   repost.Detector
+	Reposts          repost.Store
 	Sender           sender.Sender
 	WidgetDispatcher *widget.Dispatcher
 
@@ -52,7 +52,7 @@ func New(
 	client *disgobot.Client,
 	store store.Store,
 	logger *zap.SugaredLogger,
-	rd repost.Detector,
+	reposts repost.Store,
 ) *Bot {
 	banned := ttlcache.NewCache()
 	banned.SetTTL(15 * time.Second)
@@ -65,7 +65,7 @@ func New(
 	return &Bot{
 		Log:              logger,
 		Config:           config,
-		RepostDetector:   rd,
+		Reposts:          reposts,
 		BannedUsers:      banned,
 		EmbedCache:       cache.NewEmbedCache(),
 		ArtworkCache:     goCache.New(60*time.Minute, 90*time.Minute),
@@ -127,7 +127,9 @@ func (b *Bot) Start(ctx context.Context) error {
 	defer cancel()
 
 	b.Store.Close(shutdownCtx)
-	b.RepostDetector.Close()
+	if b.Reposts != nil {
+		_ = b.Reposts.Close()
+	}
 	b.Client.Close(shutdownCtx)
 
 	return ctx.Err()

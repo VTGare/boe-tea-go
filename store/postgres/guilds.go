@@ -14,7 +14,7 @@ import (
 // settingColumns are the columns UpdateGuild writes, in settingValues
 // order.
 const settingColumns = `prefix, post_limit, tags, reactions, crosspost, skip_first_tweet, quotes,
-	nsfw_quotes, disabled_providers, repost_mode, repost_ttl, art_channels`
+	nsfw_quotes, disabled_providers, repost_mode, repost_scope, repost_ttl, art_channels`
 
 const guildColumns = `id, ` + settingColumns + `, created_at, updated_at`
 
@@ -42,7 +42,7 @@ func (g *guildStore) CreateGuild(ctx context.Context, id string) (*store.Guild, 
 	args := append(append([]any{guild.ID}, settingValues(guild)...), guild.CreatedAt, guild.UpdatedAt)
 
 	_, err := g.pool.Exec(ctx, `INSERT INTO guilds (`+guildColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		ON CONFLICT (id) DO NOTHING`, args...)
 	if err != nil {
 		return nil, err
@@ -56,7 +56,7 @@ func (g *guildStore) UpdateGuild(ctx context.Context, guild *store.Guild) (*stor
 	args := append(append([]any{guild.ID}, settingValues(guild)...), guild.UpdatedAt)
 
 	row := g.pool.QueryRow(ctx, `UPDATE guilds SET (`+settingColumns+`, updated_at)
-		= ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		= ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		WHERE id = $1
 		RETURNING `+guildColumns, args...)
 
@@ -129,18 +129,19 @@ func settingValues(g *store.Guild) []any {
 
 	return []any{
 		g.Prefix, p.Limit, p.Tags, p.Reactions, p.Crosspost, p.SkipFirstTweet, p.Quotes,
-		p.NSFWQuotes, disabled, string(g.Repost.Mode), g.Repost.TTL, channels,
+		p.NSFWQuotes, disabled, string(g.Repost.Mode), string(g.Repost.Scope), g.Repost.TTL, channels,
 	}
 }
 
 func scanGuild(row guildRow, guild *store.Guild) error {
 	var (
-		mode string
-		p    = &guild.Posting
+		mode  string
+		scope string
+		p     = &guild.Posting
 	)
 
 	if err := row.Scan(&guild.ID, &guild.Prefix, &p.Limit, &p.Tags, &p.Reactions, &p.Crosspost,
-		&p.SkipFirstTweet, &p.Quotes, &p.NSFWQuotes, &guild.DisabledProviders, &mode, &guild.Repost.TTL,
+		&p.SkipFirstTweet, &p.Quotes, &p.NSFWQuotes, &guild.DisabledProviders, &mode, &scope, &guild.Repost.TTL,
 		&guild.ArtChannels, &guild.CreatedAt, &guild.UpdatedAt,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -151,6 +152,7 @@ func scanGuild(row guildRow, guild *store.Guild) error {
 	}
 
 	guild.Repost.Mode = store.RepostMode(mode)
+	guild.Repost.Scope = store.RepostScope(scope)
 
 	if guild.DisabledProviders == nil {
 		guild.DisabledProviders = make([]string, 0)

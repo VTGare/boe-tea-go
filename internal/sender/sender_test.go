@@ -1,6 +1,7 @@
 package sender
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -101,7 +102,7 @@ func newTestSender(c *bot.Client) (*DiscordSender, *discordAPI) {
 	api := &discordAPI{}
 	c.Rest.HTTPClient().Transport = api
 
-	d := NewDiscordSender(c, nil)
+	d := NewDiscordSender(context.Background(), c, nil)
 	d.backoff = time.Millisecond
 
 	return d, api
@@ -144,32 +145,26 @@ var _ = Describe("DiscordSender permissions", func() {
 		Expect(ok).To(BeTrue())
 	})
 
-	It("grants guild permissions held by a member role", func() {
+	It("grants channel permissions from a member role", func() {
 		c := newTestClient()
 		c.Caches.AddMember(discord.Member{GuildID: gt.GuildID, User: discord.User{ID: gt.BotID}, RoleIDs: []snowflake.ID{testRoleID}})
 		d, _ := newTestSender(c)
 
-		Expect(d.BotHasGuildPerms(gt.GuildID, discord.PermissionManageMessages)).To(BeTrue())
+		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, discord.PermissionManageMessages)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ok).To(BeTrue())
 	})
 
-	It("denies guild permissions the bot lacks", func() {
-		d, _ := newTestSender(newTestClient())
-
-		Expect(d.BotHasGuildPerms(gt.GuildID, discord.PermissionManageMessages)).To(BeFalse())
-	})
-
-	It("grants the guild owner every permission", func() {
-		c := newTestClient()
-		c.Caches.AddGuild(discord.CacheGuild{Guild: discord.Guild{ID: gt.GuildID, OwnerID: gt.BotID}})
+	It("denies channel permissions revoked by a channel overwrite", func() {
+		c := newTestClient(denyEveryone(discord.PermissionManageMessages))
+		c.Caches.AddMember(discord.Member{GuildID: gt.GuildID, User: discord.User{ID: gt.BotID}, RoleIDs: []snowflake.ID{testRoleID}})
 		d, _ := newTestSender(c)
 
-		Expect(d.BotHasGuildPerms(gt.GuildID, discord.PermissionManageMessages)).To(BeTrue())
-	})
+		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, discord.PermissionManageMessages)
 
-	It("reports no guild permissions in DMs", func() {
-		d, _ := newTestSender(newTestClient())
-
-		Expect(d.BotHasGuildPerms(0, discord.PermissionManageMessages)).To(BeFalse())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ok).To(BeFalse())
 	})
 })
 
@@ -205,7 +200,7 @@ var _ = Describe("DiscordSender sends", func() {
 	It("retries Discord's server errors with the whole file", func() {
 		c := newTestClient()
 		rec := gt.Attach(c)
-		d := NewDiscordSender(c, nil)
+		d := NewDiscordSender(context.Background(), c, nil)
 		d.backoff = time.Millisecond
 
 		failing := &discordAPI{statuses: []int{http.StatusBadGateway}}
@@ -294,14 +289,19 @@ var _ = Describe("FakeSender", func() {
 		fake = NewFake()
 	})
 
-	It("defaults to allowing every permission check", func() {
+	It("defaults to allowing every permission check and honors DeniedPerms", func() {
 		ok, err := fake.HasChannelPerms(1, 2, SendPermissions)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
 
-		ok, err = fake.BotHasGuildPerms(1, discord.PermissionManageMessages)
+		fake.DeniedPerms = discord.PermissionManageMessages
+		ok, err = fake.HasChannelPerms(1, 2, discord.PermissionManageMessages)
 
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ok).To(BeFalse())
+
+		ok, err = fake.HasChannelPerms(1, 2, SendPermissions)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
 	})

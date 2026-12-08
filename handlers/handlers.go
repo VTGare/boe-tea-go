@@ -16,7 +16,6 @@ import (
 	"github.com/VTGare/boe-tea-go/internal/embeds"
 	"github.com/VTGare/boe-tea-go/messages"
 	"github.com/VTGare/boe-tea-go/post"
-	"github.com/VTGare/boe-tea-go/repost"
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/VTGare/gumi/v2"
 
@@ -182,6 +181,15 @@ func onGuild(b *bot.Bot, g discord.Guild) {
 func OnGuildLeave(b *bot.Bot) func(*events.GuildLeave) {
 	return func(e *events.GuildLeave) {
 		b.Log.With("guild_id", e.GuildID).Info("bot kicked/banned from guild")
+
+		if b.Reposts != nil {
+			ctx, cancel := botContext(b, 5*time.Second)
+			defer cancel()
+
+			if err := b.Reposts.DeleteByGuild(ctx, e.GuildID.String()); err != nil {
+				b.Log.With("guild_id", e.GuildID, "error", err).Warn("failed to remove guild reposts")
+			}
+		}
 	}
 }
 
@@ -204,7 +212,20 @@ func OnChannelDelete(b *bot.Bot) func(*events.GuildChannelDelete) {
 		channelID := e.ChannelID.String()
 		log := b.Log.With("channel_id", channelID, "guild_id", e.GuildID)
 
-		guild, err := b.Store.Guild(b.Context, e.GuildID.String())
+		ctx, cancel := botContext(b, 5*time.Second)
+		defer cancel()
+
+		if b.Reposts != nil {
+			if err := b.Reposts.DeleteByChannel(ctx, channelID); err != nil {
+				log.With("error", err).Warn("failed to remove channel reposts")
+			}
+		}
+
+		if b.Store == nil {
+			return
+		}
+
+		guild, err := b.Store.Guild(ctx, e.GuildID.String())
 		if err != nil {
 			log.With("error", err).Warn("failed to find guild")
 			return
@@ -220,7 +241,7 @@ func OnChannelDelete(b *bot.Bot) func(*events.GuildChannelDelete) {
 
 		if slices.Contains(guild.ArtChannels, channelID) {
 			_, err = b.Store.DeleteArtChannels(
-				b.Context,
+				ctx,
 				guild.ID,
 				[]string{channelID},
 			)
@@ -234,6 +255,20 @@ func OnChannelDelete(b *bot.Bot) func(*events.GuildChannelDelete) {
 func OnMessageRemove(b *bot.Bot) func(*events.MessageDelete) {
 	return func(e *events.MessageDelete) {
 		log := b.Log.With("channel_id", e.ChannelID, "parent_id", e.MessageID)
+
+		if b.Reposts != nil {
+			ctx, cancel := botContext(b, 5*time.Second)
+			defer cancel()
+
+			if err := b.Reposts.DeleteByMessages(ctx, e.ChannelID.String(), e.MessageID.String()); err != nil {
+				log.With("error", err).Warn("failed to remove repost")
+			}
+		}
+
+		if b.EmbedCache == nil {
+			return
+		}
+
 		msg, ok := b.EmbedCache.Get(
 			e.ChannelID.String(), e.MessageID.String(),
 		)
@@ -250,11 +285,12 @@ func OnMessageRemove(b *bot.Bot) func(*events.MessageDelete) {
 			log.With("user_id", msg.AuthorID).Info("removing children messages")
 
 			for _, child := range msg.Children {
-				log.With("user_id", msg.AuthorID, "message_id", child.MessageID).Info("removing a repost")
-				if err := b.RepostDetector.Delete(b.Context, child.ChannelID, child.ArtworkID); err != nil {
-					if !errors.Is(err, repost.ErrNotFound) {
-						log.With("error", err).Warn("failed to remove repost")
+				if b.Reposts != nil {
+					ctx, cancel := botContext(b, 5*time.Second)
+					if err := b.Reposts.DeleteByMessages(ctx, child.ChannelID, child.MessageID); err != nil {
+						log.With("error", err, "message_id", child.MessageID).Warn("failed to remove child repost")
 					}
+					cancel()
 				}
 
 				log.With("user_id", msg.AuthorID, "message_id", child.MessageID).Info("removing a child message")
@@ -270,6 +306,15 @@ func OnMessageRemove(b *bot.Bot) func(*events.MessageDelete) {
 			}
 		}
 	}
+}
+
+func botContext(b *bot.Bot, timeout time.Duration) (context.Context, context.CancelFunc) {
+	parent := b.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+
+	return context.WithTimeout(parent, timeout)
 }
 
 func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
@@ -309,6 +354,12 @@ func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
 				return err
 			}
 
+			if b.Reposts != nil {
+				if delErr := b.Reposts.DeleteByMessages(ctx, r.ChannelID.String(), r.MessageID.String()); delErr != nil {
+					log.With("error", delErr).Warn("failed to remove repost")
+				}
+			}
+
 			if !msg.IsParent {
 				return nil
 			}
@@ -340,6 +391,17 @@ func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
 
 				if err != nil {
 					log.With("error", err).Warn("failed to delete children messages")
+				}
+
+				if b.Reposts != nil {
+					ids := make([]string, 0, len(messageIDs))
+					for _, id := range messageIDs {
+						ids = append(ids, id.String())
+					}
+
+					if delErr := b.Reposts.DeleteByMessages(ctx, channelID.String(), ids...); delErr != nil {
+						log.With("error", delErr).Warn("failed to remove child reposts")
+					}
 				}
 			}
 

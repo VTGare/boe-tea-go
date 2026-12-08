@@ -30,6 +30,7 @@ type Options struct {
 // Input is an artwork waiting to be rendered.
 type Input struct {
 	ID            string
+	SourceKey     string
 	Footer        string
 	Rendered      artworks.Rendered
 	SkipFirstPage bool
@@ -37,8 +38,9 @@ type Input struct {
 
 // Bundle groups the messages built for one artwork.
 type Bundle struct {
-	ID    string
-	Sends []*discord.MessageCreate
+	ID        string
+	SourceKey string
+	Sends     []*discord.MessageCreate
 }
 
 // Build renders every input into a Bundle.
@@ -57,7 +59,7 @@ func Build(inputs []Input, opts Options) []Bundle {
 		}
 
 		decorate(sends, opts)
-		bundles = append(bundles, Bundle{ID: in.ID, Sends: sends})
+		bundles = append(bundles, Bundle{ID: in.ID, SourceKey: in.SourceKey, Sends: sends})
 	}
 
 	return bundles

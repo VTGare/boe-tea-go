@@ -48,7 +48,7 @@ var _ = BeforeEach(func() {
 	Expect(ok).To(BeTrue())
 
 	_, err := ps.pool.Exec(context.Background(),
-		`TRUNCATE bookmarks, user_groups, users, artworks, guilds RESTART IDENTITY CASCADE`)
+		`TRUNCATE reposts, bookmarks, user_groups, users, artworks, guilds RESTART IDENTITY CASCADE`)
 	Expect(err).NotTo(HaveOccurred())
 })
 
@@ -295,23 +295,23 @@ var _ = Describe("Bookmarks", func() {
 var _ = Describe("Guild settings", func() {
 	ctx := context.Background()
 
-	It("round-trips grouped settings, providers and repost TTLs", func() {
+	It("round-trips grouped settings, providers and repost settings", func() {
 		g, err := testStore.CreateGuild(ctx, "g-settings")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(g.Posting.SkipFirstTweet).To(BeTrue())
-		Expect(g.Repost).To(Equal(store.Repost{Mode: store.RepostNotify, TTL: 24 * time.Hour}))
+		Expect(g.Repost).To(Equal(store.Repost{Mode: store.RepostNotify, Scope: store.RepostScopeChannel, TTL: 24 * time.Hour}))
 
 		g.Posting.Limit = 25
 		g.Posting.Quotes = false
 		g.SetProvider("bluesky", false)
-		g.Repost = store.Repost{Mode: store.RepostStrict, TTL: 72 * time.Hour}
+		g.Repost = store.Repost{Mode: store.RepostStrict, Scope: store.RepostScopeServer, TTL: 72 * time.Hour}
 
 		updated, err := testStore.UpdateGuild(ctx, g)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(updated.Posting.Limit).To(Equal(25))
 		Expect(updated.Posting.Quotes).To(BeFalse())
 		Expect(updated.ProviderEnabled("bluesky")).To(BeFalse())
-		Expect(updated.Repost).To(Equal(store.Repost{Mode: store.RepostStrict, TTL: 72 * time.Hour}))
+		Expect(updated.Repost).To(Equal(store.Repost{Mode: store.RepostStrict, Scope: store.RepostScopeServer, TTL: 72 * time.Hour}))
 	})
 
 	It("rejects out-of-range settings at the database", func() {
@@ -326,6 +326,11 @@ var _ = Describe("Guild settings", func() {
 		g.Repost.TTL = time.Second
 		_, err = testStore.UpdateGuild(ctx, g)
 		Expect(err).To(MatchError(ContainSubstring("guilds_repost_ttl_check")))
+
+		g.Repost.TTL = time.Hour
+		g.Repost.Scope = "global"
+		_, err = testStore.UpdateGuild(ctx, g)
+		Expect(err).To(MatchError(ContainSubstring("guilds_repost_scope_check")))
 	})
 })
 
@@ -360,10 +365,51 @@ var _ = Describe("Migrations", func() {
 		Expect(err).NotTo(HaveOccurred())
 		versions, err := pgx.CollectRows(rows, pgx.RowTo[int])
 		Expect(err).NotTo(HaveOccurred())
-		Expect(versions).To(Equal([]int{1}))
+		Expect(versions).To(Equal([]int{1, 4}))
 
 		_, err = pool.Exec(ctx, `INSERT INTO artworks (url, source_key, created_at, updated_at)
 			VALUES ('https://x.com/a/status/1', 'twitter:1', now(), now())`)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("migrates existing guilds to channel repost scope and creates the reposts table", func() {
+		baseline, err := migrationFiles.ReadFile("migrations/0001_baseline.sql")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = pool.Exec(ctx, string(baseline))
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = pool.Exec(ctx, `CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = pool.Exec(ctx, `INSERT INTO schema_migrations (version, name) VALUES
+			(1, 'baseline'), (2, 'guild_settings'), (3, 'artwork_source_keys')`)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = pool.Exec(ctx, `INSERT INTO guilds (id, created_at, updated_at) VALUES ('g-old', now(), now())`)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(migrate(ctx, pool)).To(Succeed())
+
+		rows, err := pool.Query(ctx, `SELECT version FROM schema_migrations ORDER BY version`)
+		Expect(err).NotTo(HaveOccurred())
+		versions, err := pgx.CollectRows(rows, pgx.RowTo[int])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(versions).To(Equal([]int{1, 2, 3, 4}))
+
+		var scope string
+		Expect(pool.QueryRow(ctx, `SELECT repost_scope FROM guilds WHERE id = 'g-old'`).Scan(&scope)).To(Succeed())
+		Expect(scope).To(Equal("channel"))
+
+		_, err = pool.Exec(ctx, `UPDATE guilds SET repost_scope = 'bad' WHERE id = 'g-old'`)
+		Expect(err).To(MatchError(ContainSubstring("guilds_repost_scope_check")))
+
+		_, err = pool.Exec(ctx, `INSERT INTO reposts (guild_id, channel_id, source_key, url, message_id, posted_at, expires_at)
+			VALUES ('g-old', 'c1', 'twitter:1', 'https://x.com/a/status/1', 'm1', now(), now() + interval '1 day')`)
 		Expect(err).NotTo(HaveOccurred())
 	})
 

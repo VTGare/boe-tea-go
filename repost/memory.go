@@ -2,56 +2,168 @@ package repost
 
 import (
 	"context"
-	"fmt"
+	"slices"
+	"sync"
 	"time"
-
-	"github.com/ReneKroon/ttlcache"
 )
 
-type inMemory struct {
-	cache *ttlcache.Cache
+type memKey struct {
+	channelID string
+	sourceKey string
 }
 
-func NewMemory() Detector {
-	return &inMemory{cache: ttlcache.NewCache()}
+type Memory struct {
+	mu      sync.Mutex
+	records map[memKey]Record
+	now     func() time.Time
 }
 
-func (rd inMemory) Delete(_ context.Context, channelID, artworkID string) error {
-	ok := rd.cache.Remove(fmt.Sprintf("%v:%v", channelID, artworkID))
-	if !ok {
-		return ErrNotFound
+func NewMemory() *Memory {
+	return &Memory{
+		records: make(map[memKey]Record),
+		now:     func() time.Time { return time.Now().UTC() },
 	}
-
-	return nil
 }
 
-func (rd inMemory) Create(_ context.Context, rep *Repost, ttl time.Duration) error {
-	rep.ExpiresAt = time.Now().Add(ttl)
-	rd.cache.SetWithTTL(rd.key(rep), rep, ttl)
+func (m *Memory) Find(_ context.Context, q Lookup) (*Record, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-	return nil
-}
-
-func (rd inMemory) Find(_ context.Context, channelID, artworkID string) (*Repost, error) {
-	rep, ok := rd.cache.Get(fmt.Sprintf("%v:%v", channelID, artworkID))
+	rec, ok := m.findLocked(q, m.now())
 	if !ok {
 		return nil, ErrNotFound
 	}
 
-	typed, ok := rep.(*Repost)
-	if !ok || typed == nil {
-		return nil, ErrNotFound
+	return &rec, nil
+}
+
+func (m *Memory) Record(_ context.Context, r Record, scope Scope, ttl time.Duration) (*Record, bool, error) {
+	if ttl <= 0 {
+		return nil, false, nil
 	}
 
-	return typed, nil
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := m.now()
+	if r.PostedAt.IsZero() {
+		r.PostedAt = now
+	}
+
+	r.ExpiresAt = r.PostedAt.Add(ttl)
+
+	if existing, ok := m.findLocked(Lookup{
+		GuildID:   r.GuildID,
+		ChannelID: r.ChannelID,
+		SourceKey: r.SourceKey,
+		Scope:     scope,
+		TTL:       ttl,
+	}, now); ok {
+		return &existing, false, nil
+	}
+
+	m.records[memKey{channelID: r.ChannelID, sourceKey: r.SourceKey}] = r
+
+	return nil, true, nil
 }
 
-func (inMemory) key(rep *Repost) string {
-	return fmt.Sprintf("%v:%v", rep.ChannelID, rep.ID)
-}
+func (m *Memory) DeleteByMessages(_ context.Context, channelID string, messageIDs ...string) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
 
-func (rd inMemory) Close() error {
-	rd.cache.Close()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k, rec := range m.records {
+		if k.channelID == channelID && slices.Contains(messageIDs, rec.MessageID) {
+			delete(m.records, k)
+		}
+	}
 
 	return nil
+}
+
+func (m *Memory) DeleteByChannel(_ context.Context, channelID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k := range m.records {
+		if k.channelID == channelID {
+			delete(m.records, k)
+		}
+	}
+
+	return nil
+}
+
+func (m *Memory) DeleteByGuild(_ context.Context, guildID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k, rec := range m.records {
+		if rec.GuildID == guildID {
+			delete(m.records, k)
+		}
+	}
+
+	return nil
+}
+
+func (*Memory) Close() error {
+	return nil
+}
+
+func (m *Memory) findLocked(q Lookup, now time.Time) (Record, bool) {
+	if normalizeScope(q.Scope) == ScopeChannel {
+		key := memKey{channelID: q.ChannelID, sourceKey: q.SourceKey}
+		rec, ok := m.records[key]
+		if !ok {
+			return Record{}, false
+		}
+
+		if !isActive(rec, now, q.TTL) {
+			if !rec.ExpiresAt.After(now) {
+				delete(m.records, key)
+			}
+
+			return Record{}, false
+		}
+
+		rec.ExpiresAt = effectiveExpiry(rec, q.TTL)
+
+		return rec, true
+	}
+
+	var (
+		best  Record
+		found bool
+	)
+
+	for key, rec := range m.records {
+		if rec.GuildID != q.GuildID || rec.SourceKey != q.SourceKey {
+			continue
+		}
+
+		if !isActive(rec, now, q.TTL) {
+			if !rec.ExpiresAt.After(now) {
+				delete(m.records, key)
+			}
+
+			continue
+		}
+
+		if !found || rec.PostedAt.Before(best.PostedAt) {
+			best = rec
+			found = true
+		}
+	}
+
+	if !found {
+		return Record{}, false
+	}
+
+	best.ExpiresAt = effectiveExpiry(best, q.TTL)
+
+	return best, true
 }

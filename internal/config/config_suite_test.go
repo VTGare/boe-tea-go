@@ -19,7 +19,6 @@ var _ = BeforeSuite(func() {
 		"POSTGRES_DSN", "MONGO_URI", "PGHOST_X",
 		"BOETEA_DISCORD_TOKEN", "BOETEA_DISCORD_AUTHOR_ID", "BOETEA_DISCORD_DEV_GUILD_ID",
 		"BOETEA_STORE_BACKEND", "BOETEA_POSTGRES_DSN", "BOETEA_MONGO_URI", "BOETEA_MONGO_DATABASE",
-		"BOETEA_REPOST_TYPE", "BOETEA_REDIS_URI",
 		"BOETEA_PIXIV_AUTH_TOKEN", "BOETEA_PIXIV_REFRESH_TOKEN", "BOETEA_PIXIV_PROXY_HOST",
 		"BOETEA_SAUCENAO_KEY", "BOETEA_SENTRY_DSN",
 		"BOETEA_MEDIA_MAX_CONCURRENT", "BOETEA_MEDIA_SPOOL_DIR", "BOETEA_PPROF_PORT",
@@ -60,8 +59,6 @@ var _ = Describe("Environment", func() {
 		setenv("BOETEA_DISCORD_AUTHOR_ID", "1")
 		setenv("BOETEA_STORE_BACKEND", "postgres")
 		setenv("BOETEA_POSTGRES_DSN", "postgres://env/db")
-		setenv("BOETEA_REPOST_TYPE", "redis")
-		setenv("BOETEA_REDIS_URI", "redis://localhost:6379")
 		setenv("BOETEA_PIXIV_AUTH_TOKEN", "auth")
 		setenv("BOETEA_PIXIV_REFRESH_TOKEN", "refresh")
 		setenv("BOETEA_PIXIV_PROXY_HOST", "https://proxy")
@@ -75,7 +72,6 @@ var _ = Describe("Environment", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(*cfg.Discord).To(Equal(Discord{Token: "token", AuthorID: "1"}))
-		Expect(*cfg.Repost).To(Equal(Repost{Type: "redis", RedisURI: "redis://localhost:6379"}))
 		Expect(*cfg.Pixiv).To(Equal(Pixiv{AuthToken: "auth", RefreshToken: "refresh", ProxyHost: "https://proxy"}))
 		Expect(cfg.SauceNAO).To(Equal("sauce"))
 		Expect(cfg.Sentry).To(Equal("sentry"))

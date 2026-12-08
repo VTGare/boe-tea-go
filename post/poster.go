@@ -37,7 +37,7 @@ type Deps struct {
 
 	Match func(url string) (string, artworks.Provider)
 
-	Reposts      repost.Detector
+	Reposts      repost.Store
 	ArtworkCache *goCache.Cache
 
 	Sender sender.Sender
@@ -105,7 +105,7 @@ func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, erro
 		errs = append(errs, fmt.Errorf("failed to fetch artworks: %w", err))
 	}
 
-	pages, err := r.deliver(guild, run.ChannelID, fetched.items, run, opts)
+	delivered, err := r.deliver(guild, run.ChannelID, fetched.items, run, opts)
 	if err != nil {
 		if _, ok := errors.AsType[*renderError](err); ok {
 			errs = append(errs, err)
@@ -116,14 +116,17 @@ func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, erro
 		errs = append(errs, err)
 	}
 
-	if err := r.finalize(run, guild, pages, fetched, opts); err != nil {
+	raced := r.recordReposts(ctx, guild, run.ChannelID, run, opts, fetched, delivered)
+	allReposts := append(fetched.reposts, raced...)
+
+	if err := r.finalize(run, guild, delivered.pages, fetched, opts); err != nil {
 		errs = append(errs, err)
 	}
 
 	// Repost notices are extra: if one fails, log it and carry on.
-	_ = r.notifyReposts(guild, run, fetched.reposts, fetched.matched)
+	_ = r.notifyReposts(guild, run, allReposts, fetched.matched)
 
-	sent := pagesToInfos(pages)
+	sent := pagesToInfos(delivered.pages)
 
 	if group, ok := user.FindGroup(run.ChannelID.String()); user.Crosspost && ok {
 		cross, err := r.Crosspost(ctx, run, run.AuthorID, group)
@@ -233,7 +236,7 @@ func DepsFromBot(b *bot.Bot) Deps {
 		Match:  b.Match,
 	}
 
-	deps.Reposts = b.RepostDetector
+	deps.Reposts = b.Reposts
 	deps.ArtworkCache = b.ArtworkCache
 	deps.Sender = b.Sender
 	deps.Log = b.Log

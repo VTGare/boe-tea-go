@@ -130,7 +130,7 @@ func newestMessageID(h *harness, channelID snowflake.ID) snowflake.ID {
 var _ = Describe("Posting", func() {
 	var (
 		h        *harness
-		detector repost.Detector
+		detector repost.Store
 		rec      *recordedStats
 	)
 
@@ -240,13 +240,13 @@ var _ = Describe("Posting", func() {
 		after, err := h.messagesAfter(h.cfg.channelID, seed2.ID, 10)
 		Expect(err).NotTo(HaveOccurred())
 
-		notice := findEmbedByTitle(after, repostNoticeName)
+		notice := findRepostNotice(after)
 		Expect(notice).NotTo(BeNil())
 		DeferCleanup(func() { h.deleteAll(notice.ChannelID, notice.ID) })
 	})
 
 	It("deletes reposts in strict mode", func() {
-		perm, err := h.sender.BotHasGuildPerms(h.cfg.guildID, discord.PermissionManageMessages)
+		perm, err := h.sender.HasChannelPerms(h.cfg.guildID, h.cfg.channelID, discord.PermissionManageMessages)
 		Expect(err).NotTo(HaveOccurred())
 
 		if !perm {
@@ -284,7 +284,7 @@ var _ = Describe("Posting", func() {
 		after, err := h.messagesAfter(h.cfg.channelID, seed1.ID, 10)
 		Expect(err).NotTo(HaveOccurred())
 
-		notice := findEmbedByTitle(after, repostNoticeName)
+		notice := findRepostNotice(after)
 		Expect(notice).NotTo(BeNil())
 		DeferCleanup(func() { h.deleteAll(notice.ChannelID, notice.ID) })
 	})
@@ -391,7 +391,7 @@ var _ = Describe("Reposts", func() {
 			if tag == "off-2" {
 				after, err := h.messagesAfter(h.cfg.channelID, seed.ID, 10)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(findEmbedByTitle(after, repostNoticeName)).To(BeNil())
+				Expect(findRepostNotice(after)).To(BeNil())
 			}
 		}
 	})
@@ -427,7 +427,7 @@ var _ = Describe("Reposts", func() {
 		after, err := h.messagesAfter(h.cfg.channelID, seed2.ID, 10)
 		Expect(err).NotTo(HaveOccurred())
 
-		notice := findEmbedByTitle(after, repostNoticeName)
+		notice := findRepostNotice(after)
 		Expect(notice).NotTo(BeNil())
 		DeferCleanup(func() { h.deleteAll(notice.ChannelID, notice.ID) })
 	})
@@ -469,7 +469,7 @@ var _ = Describe("Reposts", func() {
 		after, err := h.messagesAfter(h.cfg.channelID, seed2.ID, 10)
 		Expect(err).NotTo(HaveOccurred())
 
-		notice := findEmbedByTitle(after, repostNoticeName)
+		notice := findRepostNotice(after)
 		Expect(notice).NotTo(BeNil())
 		DeferCleanup(func() { h.deleteAll(notice.ChannelID, notice.ID) })
 	})
@@ -506,7 +506,7 @@ var _ = Describe("Reposts", func() {
 
 		after, err := h.messagesAfter(h.cfg.channelID, seed2.ID, 10)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(findEmbedByTitle(after, repostNoticeName)).To(BeNil())
+		Expect(findRepostNotice(after)).To(BeNil())
 	})
 
 	It("skips ignored users outside commands", func() {

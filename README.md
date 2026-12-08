@@ -64,10 +64,6 @@ Please use `bt!help` command for documentation. Complete documentation is planne
         "refresh_token": "Pixiv refresh token. Refer to https://gist.github.com/upbit/6edda27cb1644e94183291109b8a5fde to acquire.",
         "proxy_host": "Pixiv reverse proxy host, defaults to https://boetea.dev"
     },
-    "repost": {
-        "type": "Two options are supported: redis and memory.",
-        "redis_uri": "Fill this in if repost type is redis."
-    },
     "saucenao": "Sauce NAO API key, optional",
     "sentry": "Sentry API key, optional",
     "quotes": [
@@ -94,7 +90,6 @@ Every setting can also come from a `BOETEA_*` environment variable, which wins o
 | `BOETEA_STORE_BACKEND` | `store.backend` (`mongo` or `postgres`) |
 | `BOETEA_POSTGRES_DSN` | `store.postgres.dsn` |
 | `BOETEA_MONGO_URI`, `BOETEA_MONGO_DATABASE` | `mongo.uri`, `mongo.default_db` |
-| `BOETEA_REPOST_TYPE`, `BOETEA_REDIS_URI` | `repost.type`, `repost.redis_uri` |
 | `BOETEA_PIXIV_AUTH_TOKEN`, `BOETEA_PIXIV_REFRESH_TOKEN`, `BOETEA_PIXIV_PROXY_HOST` | `pixiv.*` |
 | `BOETEA_SAUCENAO_KEY` | `saucenao` |
 | `BOETEA_SENTRY_DSN` | `sentry` |

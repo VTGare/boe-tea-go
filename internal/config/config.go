@@ -20,7 +20,6 @@ type Config struct {
 	Discord    *Discord     `json:"discord"`
 	Mongo      *Mongo       `json:"mongo"`
 	Store      *StoreConfig `json:"store"`
-	Repost     *Repost      `json:"repost"`
 	Pixiv      *Pixiv       `json:"pixiv"`
 	SauceNAO   string       `json:"saucenao"`
 	Encryption string       `json:"encryption"`
@@ -66,12 +65,6 @@ type StoreConfig struct {
 	Backend  string    `json:"backend"`
 	Mongo    *Mongo    `json:"mongo"`
 	Postgres *Postgres `json:"postgres"`
-}
-
-// Repost stores repost detector configuration. Supported types: "memory", "redis". RedisURI is not required for in-memory storage.
-type Repost struct {
-	Type     string `json:"type"`
-	RedisURI string `json:"redis_uri"`
 }
 
 // Media stores media download limits. Every field is optional;
@@ -162,10 +155,6 @@ func (c *Config) fillSections() {
 		c.Discord = &Discord{}
 	}
 
-	if c.Repost == nil {
-		c.Repost = &Repost{}
-	}
-
 	if c.Pixiv == nil {
 		c.Pixiv = &Pixiv{}
 	}
@@ -189,8 +178,6 @@ func (c *Config) applyEnv() error {
 		{"BOETEA_DISCORD_TOKEN", &c.Discord.Token},
 		{"BOETEA_DISCORD_AUTHOR_ID", &c.Discord.AuthorID},
 		{"BOETEA_DISCORD_DEV_GUILD_ID", &c.Discord.DevGuildID},
-		{"BOETEA_REPOST_TYPE", &c.Repost.Type},
-		{"BOETEA_REDIS_URI", &c.Repost.RedisURI},
 		{"BOETEA_PIXIV_AUTH_TOKEN", &c.Pixiv.AuthToken},
 		{"BOETEA_PIXIV_REFRESH_TOKEN", &c.Pixiv.RefreshToken},
 		{"BOETEA_PIXIV_PROXY_HOST", &c.Pixiv.ProxyHost},

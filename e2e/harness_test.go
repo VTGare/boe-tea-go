@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,8 +35,7 @@ import (
 )
 
 const (
-	defaultTestDSN   = "postgres://boetea:test@127.0.0.1:5433/boetea_test?sslmode=disable"
-	repostNoticeName = "Repost detected"
+	defaultTestDSN = "postgres://boetea:test@127.0.0.1:5433/boetea_test?sslmode=disable"
 )
 
 type e2eConfig struct {
@@ -151,7 +151,7 @@ func setupHarness(ctx context.Context, cfg e2eConfig) (*harness, error) {
 		cfg:    cfg,
 		client: client,
 		store:  st,
-		sender: sender.NewDiscordSender(client, log),
+		sender: sender.NewDiscordSender(context.Background(), client, log),
 		botID:  client.ID(),
 		userID: cfg.userID,
 		log:    log,
@@ -191,7 +191,7 @@ func (h *harness) close() {
 func baselineGuild(g *store.Guild) {
 	g.Posting = store.Posting{Limit: 10, Tags: true, Crosspost: true, NSFWQuotes: true}
 	g.DisabledProviders = []string{}
-	g.Repost = store.Repost{Mode: store.RepostNotify, TTL: time.Hour}
+	g.Repost = store.Repost{Mode: store.RepostNotify, Scope: store.RepostScopeChannel, TTL: time.Hour}
 	g.ArtChannels = []string{}
 }
 
@@ -274,16 +274,16 @@ func (r *recordedStats) all() []string {
 	return append([]string(nil), r.providers...)
 }
 
-func (h *harness) newPoster(stub *stubProvider, detector repost.Detector, rec *recordedStats) *post.Poster {
-	return h.newPosterWith(h.store, stub, detector, rec)
+func (h *harness) newPoster(stub *stubProvider, reposts repost.Store, rec *recordedStats) *post.Poster {
+	return h.newPosterWith(h.store, stub, reposts, rec)
 }
 
-func (h *harness) newPosterWith(guilds post.GuildStore, stub *stubProvider, detector repost.Detector, rec *recordedStats) *post.Poster {
+func (h *harness) newPosterWith(guilds post.GuildStore, stub *stubProvider, reposts repost.Store, rec *recordedStats) *post.Poster {
 	return post.NewPoster(post.Deps{
 		Guilds:       guilds,
 		Users:        h.store,
 		Match:        stub.match,
-		Reposts:      detector,
+		Reposts:      reposts,
 		ArtworkCache: goCache.New(5*time.Minute, 10*time.Minute),
 		Sender:       h.sender,
 		Log:          h.log,
@@ -340,11 +340,11 @@ func newID() snowflake.ID {
 	return snowflake.New(time.Now())
 }
 
-func newTestBot(h *harness, stub *stubProvider, detector repost.Detector) *bot.Bot {
+func newTestBot(h *harness, stub *stubProvider, reposts repost.Store) *bot.Bot {
 	b := &bot.Bot{
 		Log:              zap.NewNop().Sugar(),
 		Store:            h.store,
-		RepostDetector:   detector,
+		Reposts:          reposts,
 		ArtworkCache:     goCache.New(5*time.Minute, 10*time.Minute),
 		EmbedCache:       cache.NewEmbedCache(),
 		Sender:           h.sender,
@@ -357,11 +357,11 @@ func newTestBot(h *harness, stub *stubProvider, detector repost.Detector) *bot.B
 	return b
 }
 
-func newDetector() repost.Detector {
-	detector := repost.NewMemory()
-	DeferCleanup(func() { detector.Close() })
+func newDetector() repost.Store {
+	store := repost.NewMemory()
+	DeferCleanup(func() { _ = store.Close() })
 
-	return detector
+	return store
 }
 
 func seedChannel(h *harness, channelID snowflake.ID, tag string) *discord.Message {
@@ -400,10 +400,10 @@ func messageIDsAfter(msgs []discord.Message) []snowflake.ID {
 	return ids
 }
 
-func findEmbedByTitle(msgs []discord.Message, title string) *discord.Message {
+func findRepostNotice(msgs []discord.Message) *discord.Message {
 	for i, m := range msgs {
 		for _, e := range m.Embeds {
-			if e.Title == title {
+			if strings.Contains(e.Description, "Already posted") || strings.Contains(e.Description, "reposts detected") {
 				return &msgs[i]
 			}
 		}

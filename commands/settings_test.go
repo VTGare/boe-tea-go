@@ -95,20 +95,27 @@ var _ = Describe("Applying settings", func() {
 		Expect(g.Posting.Limit).To(Equal(20))
 	})
 
-	It("changes repost mode and memory independently", func() {
-		c, err := applyReposts(g, "strict", "")
+	It("changes repost mode, scope and memory independently", func() {
+		c, err := applyReposts(g, "strict", "", "")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(g.Repost).To(Equal(store.Repost{Mode: store.RepostStrict, TTL: 24 * time.Hour}))
-		Expect(c.old).To(Equal("Notify, 1 day"))
-		Expect(c.new).To(Equal("Strict, 1 day"))
+		Expect(g.Repost).To(Equal(store.Repost{Mode: store.RepostStrict, Scope: store.RepostScopeChannel, TTL: 24 * time.Hour}))
+		Expect(c.old).To(Equal("Notify, per channel, 1 day"))
+		Expect(c.new).To(Equal("Strict, per channel, 1 day"))
 
-		_, err = applyReposts(g, "", "3d")
+		c, err = applyReposts(g, "", "server", "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(g.Repost.Scope).To(Equal(store.RepostScopeServer))
+		Expect(c.new).To(Equal("Strict, per server, 1 day"))
+
+		_, err = applyReposts(g, "", "", "3d")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(g.Repost.TTL).To(Equal(72 * time.Hour))
 
-		_, err = applyReposts(g, "enabled", "")
+		_, err = applyReposts(g, "enabled", "", "")
 		Expect(err).To(HaveOccurred())
-		_, err = applyReposts(g, "", "2d")
+		_, err = applyReposts(g, "", "global", "")
+		Expect(err).To(HaveOccurred())
+		_, err = applyReposts(g, "", "", "2d")
 		Expect(err).To(HaveOccurred())
 	})
 
@@ -209,6 +216,11 @@ var _ = Describe("Settings panel", func() {
 		mode := resp.Components[0].(discord.ActionRowComponent).Components[0].(discord.StringSelectMenuComponent)
 		for _, o := range mode.Options {
 			Expect(o.Default).To(Equal(o.Value == "notify"))
+		}
+
+		scope := resp.Components[1].(discord.ActionRowComponent).Components[0].(discord.StringSelectMenuComponent)
+		for _, o := range scope.Options {
+			Expect(o.Default).To(Equal(o.Value == "channel"))
 		}
 	})
 })

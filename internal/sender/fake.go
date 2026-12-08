@@ -56,8 +56,7 @@ type FakeSender struct {
 
 	ChannelPerms    bool
 	ChannelPermsErr error
-	GuildPerms      bool
-	GuildPermsErr   error
+	DeniedPerms     discord.Permissions
 
 	// ChannelGuilds answers ChannelGuildID lookups. Missing channels
 	// report an error unless ChannelErr is set.
@@ -83,7 +82,6 @@ type FakeSender struct {
 func NewFake() *FakeSender {
 	return &FakeSender{
 		ChannelPerms: true,
-		GuildPerms:   true,
 	}
 }
 
@@ -164,11 +162,19 @@ func (f *FakeSender) AddReaction(channelID, messageID snowflake.ID, emoji string
 	return f.ReactErr
 }
 
-func (f *FakeSender) HasChannelPerms(_, _ snowflake.ID, _ discord.Permissions) (bool, error) {
+func (f *FakeSender) HasChannelPerms(_, _ snowflake.ID, perms discord.Permissions) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.ChannelPerms, f.ChannelPermsErr
+	if f.ChannelPermsErr != nil {
+		return f.ChannelPerms, f.ChannelPermsErr
+	}
+
+	if !f.ChannelPerms {
+		return false, nil
+	}
+
+	return perms&f.DeniedPerms == 0, nil
 }
 
 func (f *FakeSender) ChannelGuildID(channelID snowflake.ID) (snowflake.ID, error) {
@@ -196,13 +202,6 @@ func (f *FakeSender) IsMember(guildID, userID snowflake.ID) (bool, error) {
 	}
 
 	return f.Members[MemberKey{GuildID: guildID, UserID: userID}], nil
-}
-
-func (f *FakeSender) BotHasGuildPerms(_ snowflake.ID, _ discord.Permissions) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return f.GuildPerms, f.GuildPermsErr
 }
 
 func (f *FakeSender) Expire(message *discord.Message, _ ...time.Duration) {

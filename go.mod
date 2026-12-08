@@ -10,7 +10,6 @@ require (
 	github.com/disgoorg/snowflake/v2 v2.0.3
 	github.com/everpcpc/pixiv v0.1.2
 	github.com/getsentry/sentry-go v0.49.0
-	github.com/go-redis/redis/v8 v8.11.5
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/julien040/go-ternary v1.0.2
 	github.com/onsi/ginkgo/v2 v2.21.0
@@ -25,9 +24,7 @@ require (
 )
 
 require (
-	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dghubble/sling v1.4.2 // indirect
-	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
 	github.com/disgoorg/godave v0.3.0 // indirect
 	github.com/disgoorg/json/v2 v2.0.0 // indirect
 	github.com/disgoorg/omit v1.0.0 // indirect

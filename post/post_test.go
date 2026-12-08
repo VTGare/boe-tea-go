@@ -70,6 +70,7 @@ func (s *stubArtwork) Len() int {
 
 type stubProvider struct {
 	mu     sync.Mutex
+	info   artworks.Info
 	ids    map[string]string
 	arts   map[string]*stubArtwork
 	fail   map[string]error
@@ -108,7 +109,11 @@ func (p *stubProvider) Find(id string) (artworks.Artwork, error) {
 	return nil, errors.New("stub artwork not found")
 }
 
-func (*stubProvider) Info() artworks.Info {
+func (p *stubProvider) Info() artworks.Info {
+	if p.info.Key != "" {
+		return p.info
+	}
+
 	return artworks.Info{Key: "stub", Label: "Stub"}
 }
 
@@ -177,70 +182,65 @@ func (s *stubUsers) deletions() []deletedChannel {
 	return append([]deletedChannel(nil), s.deleted...)
 }
 
-type fakeDetector struct {
-	mu      sync.Mutex
-	found   map[string]*repost.Repost
-	creates []*repost.Repost
-	findErr error
+type fakeReposts struct {
+	*repost.Memory
+
+	mu       sync.Mutex
+	recorded []repost.Record
+	findErr  error
+	raceHit  *repost.Record
 }
 
-func newFakeDetector() *fakeDetector {
-	return &fakeDetector{found: make(map[string]*repost.Repost)}
+func newFakeReposts() *fakeReposts {
+	return &fakeReposts{Memory: repost.NewMemory()}
 }
 
-func (*fakeDetector) key(channelID, artworkID string) string {
-	return channelID + "\x00" + artworkID
-}
-
-func (f *fakeDetector) Find(_ context.Context, channelID, artworkID string) (*repost.Repost, error) {
+func (f *fakeReposts) Find(ctx context.Context, q repost.Lookup) (*repost.Record, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	findErr := f.findErr
+	f.mu.Unlock()
 
-	if f.findErr != nil {
-		return nil, f.findErr
+	if findErr != nil {
+		return nil, findErr
 	}
 
-	if rep, ok := f.found[f.key(channelID, artworkID)]; ok {
-		return rep, nil
+	return f.Memory.Find(ctx, q)
+}
+
+func (f *fakeReposts) Record(ctx context.Context, r repost.Record, scope repost.Scope, ttl time.Duration) (*repost.Record, bool, error) {
+	f.mu.Lock()
+	raceHit := f.raceHit
+	f.mu.Unlock()
+
+	if raceHit != nil {
+		return raceHit, false, nil
 	}
 
-	return nil, repost.ErrNotFound
+	existing, ok, err := f.Memory.Record(ctx, r, scope, ttl)
+	if ok {
+		f.mu.Lock()
+		f.recorded = append(f.recorded, r)
+		f.mu.Unlock()
+	}
+
+	return existing, ok, err
 }
 
-func (f *fakeDetector) Create(_ context.Context, rep *repost.Repost, _ time.Duration) error {
+func (f *fakeReposts) seed(r repost.Record) {
+	_, _, _ = f.Memory.Record(context.Background(), r, repost.ScopeChannel, time.Hour)
+}
+
+func (f *fakeReposts) created() []repost.Record {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.creates = append(f.creates, rep)
-	f.found[f.key(rep.ChannelID, rep.ID)] = rep
-
-	return nil
-}
-
-func (f *fakeDetector) Delete(_ context.Context, channelID, artworkID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	delete(f.found, f.key(channelID, artworkID))
-
-	return nil
-}
-
-func (*fakeDetector) Close() error {
-	return nil
-}
-
-func (f *fakeDetector) created() []*repost.Repost {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return append([]*repost.Repost(nil), f.creates...)
+	return append([]repost.Record(nil), f.recorded...)
 }
 
 type testDeps struct {
 	guilds   *stubGuilds
 	users    *stubUsers
-	detector *fakeDetector
+	reposts  *fakeReposts
 	artCache *goCache.Cache
 	fake     *sender.FakeSender
 
@@ -252,9 +252,13 @@ type testDeps struct {
 
 func newTestPoster() (*Poster, *testDeps) {
 	deps := &testDeps{
-		guilds:      &stubGuilds{guild: &store.Guild{ID: testGuildID.String(), Posting: store.Posting{Limit: 10}}},
+		guilds: &stubGuilds{guild: &store.Guild{
+			ID:      testGuildID.String(),
+			Posting: store.Posting{Limit: 10},
+			Repost:  store.Repost{Mode: store.RepostNotify, Scope: store.RepostScopeChannel, TTL: time.Hour},
+		}},
 		users:       &stubUsers{user: &store.User{ID: testAuthorID.String()}},
-		detector:    newFakeDetector(),
+		reposts:     newFakeReposts(),
 		artCache:    goCache.New(5*time.Minute, 10*time.Minute),
 		fake:        sender.NewFake(),
 		randomQuote: func(bool) string { return "" },
@@ -264,7 +268,7 @@ func newTestPoster() (*Poster, *testDeps) {
 		Guilds:       deps.guilds,
 		Users:        deps.users,
 		Match:        func(url string) (string, artworks.Provider) { return deps.matchURL(url) },
-		Reposts:      deps.detector,
+		Reposts:      deps.reposts,
 		ArtworkCache: deps.artCache,
 		Sender:       deps.fake,
 		Log:          zap.NewNop().Sugar(),
