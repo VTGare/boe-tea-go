@@ -1,11 +1,13 @@
 package spool
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	. "github.com/onsi/ginkgo/v2"
@@ -72,22 +74,28 @@ var _ = Describe("RemoveFiles", func() {
 		Expect(spooled.Name()).NotTo(BeAnExistingFile())
 		Expect(plain).To(BeAnExistingFile())
 
-		disk.Close()
+		// Non-spooled handles must stay open for their caller.
+		_, statErr := disk.Stat()
+		Expect(statErr).NotTo(HaveOccurred())
+		Expect(disk.Close()).To(Succeed())
 	})
 })
 
 var _ = Describe("Sweep", func() {
-	It("deletes everything left behind by previous runs", func() {
+	It("deletes leftover spool files and leaves unrelated files alone", func() {
 		dir := GinkgoT().TempDir()
 		Configure(Config{Dir: dir})
 		DeferCleanup(func() { Configure(DefaultConfig()) })
 
-		stale := filepath.Join(dir, "stale.mp4")
+		stale := filepath.Join(dir, "bt-video-stale.mp4")
+		unrelated := filepath.Join(dir, "keep.txt")
 		Expect(os.WriteFile(stale, []byte("data"), 0o600)).To(Succeed())
+		Expect(os.WriteFile(unrelated, []byte("keep"), 0o600)).To(Succeed())
 
 		Sweep()
 
 		Expect(stale).NotTo(BeAnExistingFile())
+		Expect(unrelated).To(BeAnExistingFile())
 	})
 })
 
@@ -100,7 +108,7 @@ var _ = Describe("Download", func() {
 	})
 
 	It("streams content to a rewound file", func() {
-		file, err := Download("bt-video-*.mp4", strings.NewReader("data"))
+		file, err := Download("bt-video-*.mp4", strings.NewReader("data"), 16)
 
 		Expect(err).NotTo(HaveOccurred())
 
@@ -115,8 +123,18 @@ var _ = Describe("Download", func() {
 		Expect(file.Name()).NotTo(BeAnExistingFile())
 	})
 
+	It("rejects payloads exceeding maxBytes and removes the temp file", func() {
+		_, err := Download("bt-video-*.mp4", strings.NewReader("123456"), 5)
+
+		Expect(err).To(MatchError(ErrTooLarge))
+
+		entries, err := os.ReadDir(dir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(BeEmpty())
+	})
+
 	It("leaves no file behind when streaming fails", func() {
-		_, err := Download("bt-video-*.mp4", &failingReader{})
+		_, err := Download("bt-video-*.mp4", &failingReader{}, 16)
 
 		Expect(err).To(HaveOccurred())
 
@@ -124,6 +142,38 @@ var _ = Describe("Download", func() {
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(entries).To(BeEmpty())
+	})
+})
+
+var _ = Describe("Acquire", func() {
+	It("unblocks when ctx is cancelled while all slots are full", func() {
+		dir := GinkgoT().TempDir()
+		Configure(Config{MaxConcurrent: 1, Dir: dir})
+		DeferCleanup(func() { Configure(DefaultConfig()) })
+
+		release, err := Acquire(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		defer release()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		_, err = Acquire(ctx)
+		Expect(err).To(MatchError(context.DeadlineExceeded))
+	})
+
+	It("releases the original slot channel even after Configure swaps slots", func() {
+		dir := GinkgoT().TempDir()
+		Configure(Config{MaxConcurrent: 1, Dir: dir})
+		DeferCleanup(func() { Configure(DefaultConfig()) })
+
+		release, err := Acquire(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+
+		Configure(Config{MaxConcurrent: 1, Dir: dir})
+
+		// Must not block on the newly created empty channel.
+		release()
 	})
 })
 
@@ -140,6 +190,22 @@ var _ = Describe("Configure", func() {
 		Expect(cfg).To(Equal(DefaultConfig()))
 
 		Configure(DefaultConfig())
+	})
+
+	It("cleans trailing slashes in Dir so Remove works", func() {
+		dir := GinkgoT().TempDir()
+		cfg := Configure(Config{Dir: dir + string(os.PathSeparator)})
+		DeferCleanup(func() { Configure(DefaultConfig()) })
+
+		Expect(cfg.Dir).To(Equal(dir))
+
+		file, err := TempFile("bt-video-*.mp4")
+		Expect(err).NotTo(HaveOccurred())
+
+		file.Close()
+		Remove(file.Name())
+
+		Expect(file.Name()).NotTo(BeAnExistingFile())
 	})
 
 	It("keeps explicit values", func() {

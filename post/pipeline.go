@@ -11,6 +11,7 @@ import (
 	"github.com/VTGare/boe-tea-go/internal/cache"
 	"github.com/VTGare/boe-tea-go/internal/dgoutils"
 	"github.com/VTGare/boe-tea-go/internal/sender"
+	"github.com/VTGare/boe-tea-go/internal/spool"
 	"github.com/VTGare/boe-tea-go/messages"
 	"github.com/VTGare/boe-tea-go/repost"
 	"github.com/VTGare/boe-tea-go/store"
@@ -215,7 +216,7 @@ func (r *Poster) doFetch(ctx context.Context, guild *store.Guild, channelID snow
 		return slot
 	}
 
-	artwork, err := r.getOrFetch(job.provider, job.id)
+	artwork, err := r.getOrFetch(ctx, job.provider, job.id)
 	if err != nil {
 		slot.needsRecord = false
 		slot.err = err
@@ -239,7 +240,7 @@ func (r *Poster) doFetch(ctx context.Context, guild *store.Guild, channelID snow
 	return slot
 }
 
-func (r *Poster) getOrFetch(provider artworks.Provider, id string) (artworks.Artwork, error) {
+func (r *Poster) getOrFetch(ctx context.Context, provider artworks.Provider, id string) (artworks.Artwork, error) {
 	key := fmt.Sprintf("%T:%v", provider, id)
 
 	if r.deps.ArtworkCache != nil {
@@ -248,7 +249,7 @@ func (r *Poster) getOrFetch(provider artworks.Provider, id string) (artworks.Art
 		}
 	}
 
-	artwork, err := provider.Find(id)
+	artwork, err := provider.Find(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -275,20 +276,27 @@ type deliverResult struct {
 type builtMessages struct {
 	bundles        []render.Bundle
 	skippedAllKeys map[string]bool
+	files          []*discord.File
+}
+
+func (b *builtMessages) Close() {
+	spool.RemoveFiles(b.files)
+	b.files = nil
 }
 
 // deliver renders and sends every page. A failed page doesn't stop the
 // rest; all errors are returned together.
-func (r *Poster) deliver(guild *store.Guild, channelID snowflake.ID, items []fetchedItem, run Post, opts runOpts) (deliverResult, error) {
+func (r *Poster) deliver(ctx context.Context, guild *store.Guild, channelID snowflake.ID, items []fetchedItem, run Post, opts runOpts) (deliverResult, error) {
 	res := deliverResult{
 		firstMsgByKey:  make(map[string]snowflake.ID),
 		skippedAllKeys: make(map[string]bool),
 	}
 
-	built, err := r.buildMessages(guild, items, run, opts)
+	built, err := r.buildMessages(ctx, guild, items, run, opts)
 	if err != nil {
 		return res, &renderError{err}
 	}
+	defer built.Close()
 
 	res.skippedAllKeys = built.skippedAllKeys
 
@@ -363,18 +371,17 @@ func (r *Poster) deliver(guild *store.Guild, channelID snowflake.ID, items []fet
 	return res, errors.Join(errs...)
 }
 
-func (r *Poster) generateMessages(guild *store.Guild, items []fetchedItem, run Post, opts runOpts) ([]render.Bundle, error) {
-	built, err := r.buildMessages(guild, items, run, opts)
-	if err != nil {
-		return nil, err
-	}
-
-	return built.bundles, nil
-}
-
-func (r *Poster) buildMessages(guild *store.Guild, items []fetchedItem, run Post, opts runOpts) (builtMessages, error) {
+func (r *Poster) buildMessages(ctx context.Context, guild *store.Guild, items []fetchedItem, run Post, opts runOpts) (builtMessages, error) {
 	inputs := make([]render.Input, 0, len(items))
 	skippedAll := make(map[string]bool)
+	allFiles := make([]*discord.File, 0)
+
+	ok := false
+	defer func() {
+		if !ok {
+			spool.RemoveFiles(allFiles)
+		}
+	}()
 
 	for _, item := range items {
 		if item.artwork == nil {
@@ -386,9 +393,16 @@ func (r *Poster) buildMessages(guild *store.Guild, items []fetchedItem, run Post
 			quote = r.deps.RandomQuote(guild.Posting.NSFWQuotes)
 		}
 
-		rendered, err := item.artwork.Render()
+		rendered, err := item.artwork.Render(ctx)
 		if err != nil {
 			return builtMessages{}, err
+		}
+
+		allFiles = append(allFiles, rendered.Files...)
+		for _, img := range rendered.Images {
+			if img.File != nil {
+				allFiles = append(allFiles, img.File)
+			}
 		}
 
 		skip := skipFirst(guild, item.artwork, opts)
@@ -406,12 +420,18 @@ func (r *Poster) buildMessages(guild *store.Guild, items []fetchedItem, run Post
 	}
 
 	if len(inputs) == 0 {
-		return builtMessages{skippedAllKeys: skippedAll}, nil
+		ok = true
+
+		return builtMessages{skippedAllKeys: skippedAll, files: allFiles}, nil
 	}
 
+	bundles := render.Build(inputs, renderOptions(guild, run, opts))
+	ok = true
+
 	return builtMessages{
-		bundles:        render.Build(inputs, renderOptions(guild, run, opts)),
+		bundles:        bundles,
 		skippedAllKeys: skippedAll,
+		files:          allFiles,
 	}, nil
 }
 
@@ -662,7 +682,7 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 		errs = append(errs, fmt.Errorf("failed to fetch artworks: %w", err))
 	}
 
-	delivered, err := r.deliver(guild, channelID, fetched.items, run, opts)
+	delivered, err := r.deliver(ctx, guild, channelID, fetched.items, run, opts)
 	if err != nil {
 		if _, ok := errors.AsType[*renderError](err); ok {
 			log.With("error", err).Error("failed to render artworks")

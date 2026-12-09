@@ -14,12 +14,16 @@ type twitterMatcher struct {
 }
 
 func (tm twitterMatcher) Match(s string) (string, bool) {
-	u, err := url.ParseRequestURI(s)
+	u, err := url.Parse(s)
 	if err != nil {
 		return "", false
 	}
 
-	if ok := tm.regex.MatchString(u.Host); !ok {
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", false
+	}
+
+	if ok := tm.regex.MatchString(strings.ToLower(u.Hostname())); !ok {
 		return "", false
 	}
 
@@ -27,25 +31,26 @@ func (tm twitterMatcher) Match(s string) (string, bool) {
 		return r == '/'
 	})
 
-	if len(parts) < 3 {
+	var snowflake string
+	switch {
+	case len(parts) >= 4 && strings.EqualFold(parts[0], "i") && strings.EqualFold(parts[1], "web") && isStatusSegment(parts[2]):
+		snowflake = parts[3]
+	case len(parts) >= 3 && isStatusSegment(parts[1]):
+		snowflake = parts[2]
+	default:
 		return "", false
 	}
 
-	parts = parts[2:]
-	if len(parts) > 0 && parts[0] == "status" {
-		parts = parts[1:]
-	}
-
-	if len(parts) == 0 {
+	n, err := strconv.ParseUint(snowflake, 10, 64)
+	if err != nil {
 		return "", false
 	}
 
-	snowflake := parts[0]
-	if _, err := strconv.ParseUint(snowflake, 10, 64); err != nil {
-		return "", false
-	}
+	return strconv.FormatUint(n, 10), true
+}
 
-	return snowflake, true
+func isStatusSegment(seg string) bool {
+	return strings.EqualFold(seg, "status") || strings.EqualFold(seg, "statuses")
 }
 
 func (twitterMatcher) Info() artworks.Info {

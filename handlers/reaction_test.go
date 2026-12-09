@@ -49,7 +49,7 @@ func (a *reactionStubArtwork) ID() string                 { return a.id }
 func (a *reactionStubArtwork) URL() string                { return a.url }
 func (*reactionStubArtwork) Len() int                     { return 1 }
 
-func (a *reactionStubArtwork) Render() (artworks.Rendered, error) {
+func (a *reactionStubArtwork) Render(context.Context) (artworks.Rendered, error) {
 	return artworks.Rendered{
 		Title:  "Art " + a.id,
 		URL:    a.url,
@@ -69,7 +69,7 @@ func (p *reactionStubProvider) Match(raw string) (string, bool) {
 	return "", false
 }
 
-func (p *reactionStubProvider) Find(string) (artworks.Artwork, error) {
+func (p *reactionStubProvider) Find(context.Context, string) (artworks.Artwork, error) {
 	return p.art, nil
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/VTGare/boe-tea-go/repost"
 	"github.com/VTGare/boe-tea-go/store"
 
+	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -28,16 +29,23 @@ func TestPost(t *testing.T) {
 }
 
 type stubArtwork struct {
-	id        string
-	images    int
-	renderErr error
+	id          string
+	images      int
+	files       []*discord.File
+	imageFiles  []*discord.File
+	renderErr   error
+	renderPanic any
 }
 
 func (*stubArtwork) StoreArtwork() *store.Artwork {
 	return &store.Artwork{}
 }
 
-func (s *stubArtwork) Render() (artworks.Rendered, error) {
+func (s *stubArtwork) Render(_ context.Context) (artworks.Rendered, error) {
+	if s.renderPanic != nil {
+		panic(s.renderPanic)
+	}
+
 	if s.renderErr != nil {
 		return artworks.Rendered{}, s.renderErr
 	}
@@ -45,12 +53,19 @@ func (s *stubArtwork) Render() (artworks.Rendered, error) {
 	rendered := artworks.Rendered{
 		Title: "Art " + s.id,
 		URL:   "https://example.com/" + s.id,
+		Files: s.files,
 	}
 
-	for i := 0; i < s.images; i++ {
-		rendered.Images = append(rendered.Images, artworks.RenderedImage{
+	count := max(s.images, len(s.imageFiles))
+	for i := range count {
+		img := artworks.RenderedImage{
 			Preview: "https://example.com/img.png",
-		})
+		}
+		if i < len(s.imageFiles) {
+			img.File = s.imageFiles[i]
+		}
+
+		rendered.Images = append(rendered.Images, img)
 	}
 
 	return rendered, nil
@@ -65,7 +80,7 @@ func (s *stubArtwork) URL() string {
 }
 
 func (s *stubArtwork) Len() int {
-	return s.images
+	return max(s.images, len(s.imageFiles))
 }
 
 type stubProvider struct {
@@ -85,7 +100,7 @@ func (p *stubProvider) Match(url string) (string, bool) {
 	return id, ok
 }
 
-func (p *stubProvider) Find(id string) (artworks.Artwork, error) {
+func (p *stubProvider) Find(_ context.Context, id string) (artworks.Artwork, error) {
 	p.mu.Lock()
 	p.calls = append(p.calls, id)
 	p.mu.Unlock()
@@ -125,7 +140,7 @@ func (*twitterStubProvider) Match(string) (string, bool) {
 	return "tweet", true
 }
 
-func (p *twitterStubProvider) Find(string) (artworks.Artwork, error) {
+func (p *twitterStubProvider) Find(context.Context, string) (artworks.Artwork, error) {
 	return p.art, nil
 }
 

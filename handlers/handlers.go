@@ -487,7 +487,7 @@ func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
 			for _, url := range urls {
 				for _, provider := range b.ArtworkProviders {
 					if id, ok := provider.Match(url); ok {
-						artwork, err = provider.Find(id)
+						artwork, err = provider.Find(ctx, id)
 						if err != nil {
 							return fmt.Errorf("failed to find an artwork: %w", err)
 						}
@@ -657,7 +657,7 @@ func OnReactionRemove(b *bot.Bot) func(*events.MessageReactionRemove) {
 		for _, url := range urls {
 			for _, provider := range b.ArtworkProviders {
 				if id, ok := provider.Match(url); ok {
-					artwork, err = provider.Find(id)
+					artwork, err = provider.Find(ctx, id)
 					if err != nil {
 						log.With("error", err, "artwork_id", id).Error("failed to find an artwork")
 						return

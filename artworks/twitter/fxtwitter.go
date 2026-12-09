@@ -1,7 +1,9 @@
 package twitter
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -14,13 +16,19 @@ import (
 	"github.com/VTGare/boe-tea-go/internal/arrays"
 )
 
-const maxVideoBytes = 10 * 1024 * 1024
+const (
+	// Leave headroom below Discord's 10 MiB limit for multipart and JSON overhead.
+	maxVideoBytes = 10*1024*1024 - 512*1024
+	apiTimeout    = 15 * time.Second
+	fxAPIBaseURL  = "https://api.fxtwitter.com"
+)
 
 var nonAlphanumericRegex = regexp.MustCompile(`[^\p{L}\p{N} -]+`)
 
 type fxTwitter struct {
 	twitterMatcher
-	client *http.Client
+	client  *http.Client
+	baseURL string
 }
 
 type fxTwitterResponse struct {
@@ -65,32 +73,78 @@ type fxVideoVariant struct {
 func newFxTwitter() artworks.Provider {
 	return &fxTwitter{
 		twitterMatcher: twitterMatcher{},
-		client:         &http.Client{},
+		client:         &http.Client{Timeout: apiTimeout},
+		baseURL:        fxAPIBaseURL,
 	}
 }
 
-// pickVariant picks the highest-bitrate mp4 under maxVideoBytes,
-// checking sizes with a HEAD request. It returns "" when nothing fits:
-// we never download oversized videos and post a link instead.
-func (fxt *fxTwitter) pickVariant(fallback string, variants []fxVideoVariant) string {
+// pickVariant picks the highest-bitrate mp4 under maxVideoBytes, checking
+// sizes with HEAD requests. When sizes cannot be determined, it picks the
+// lowest-bitrate unknown candidate and lets the download cap enforce the limit.
+// It returns "" only when every candidate is known to exceed maxVideoBytes.
+func (fxt *fxTwitter) pickVariant(ctx context.Context, fallback string, variants []fxVideoVariant) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	mp4 := mp4Variants(variants)
 
+	lowestUnknown := ""
 	for _, m := range slices.Backward(mp4) {
-		size, err := fxt.contentLength(m.URL)
-		if err != nil || size <= 0 {
+		size, err := fxt.contentLength(ctx, m.URL)
+		if err != nil {
+			if isContextErr(ctx, err) {
+				return "", err
+			}
+
+			lowestUnknown = m.URL
+			continue
+		}
+
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+
+		if size <= 0 {
+			lowestUnknown = m.URL
 			continue
 		}
 
 		if size <= maxVideoBytes {
-			return m.URL
+			return m.URL, nil
 		}
 	}
 
 	if len(mp4) > 0 {
-		return ""
+		return lowestUnknown, nil
 	}
 
-	return fallback
+	if fallback == "" {
+		return "", nil
+	}
+
+	size, err := fxt.contentLength(ctx, fallback)
+	if err != nil {
+		if isContextErr(ctx, err) {
+			return "", err
+		}
+
+		return fallback, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	if size <= 0 || size <= maxVideoBytes {
+		return fallback, nil
+	}
+
+	return "", nil
+}
+
+func isContextErr(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func fallbackLink(variants []fxVideoVariant) string {
@@ -104,7 +158,7 @@ func fallbackLink(variants []fxVideoVariant) string {
 func mp4Variants(variants []fxVideoVariant) []fxVideoVariant {
 	mp4 := make([]fxVideoVariant, 0, len(variants))
 	for _, variant := range variants {
-		if variant.ContentType == "video/mp4" {
+		if variant.ContentType == "video/mp4" && variant.URL != "" {
 			mp4 = append(mp4, variant)
 		}
 	}
@@ -114,20 +168,38 @@ func mp4Variants(variants []fxVideoVariant) []fxVideoVariant {
 	return mp4
 }
 
-func (fxt *fxTwitter) contentLength(url string) (int64, error) {
-	resp, err := fxt.client.Head(url)
+func (fxt *fxTwitter) contentLength(ctx context.Context, rawURL string) (int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
+	if err != nil {
+		return 0, err
+	}
+
+	resp, err := fxt.client.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return 0, fmt.Errorf("unexpected response status: %v", resp.Status)
+	}
+
 	return resp.ContentLength, nil
 }
 
-func (fxt *fxTwitter) Find(id string) (artworks.Artwork, error) {
-	url := fmt.Sprintf("https://api.fxtwitter.com/i/status/%v", id)
+func (fxt *fxTwitter) Find(ctx context.Context, id string) (artworks.Artwork, error) {
+	base := fxt.baseURL
+	if base == "" {
+		base = fxAPIBaseURL
+	}
 
-	resp, err := fxt.client.Get(url)
+	reqURL := fmt.Sprintf("%s/i/status/%v", base, id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("http request: %w", err)
+	}
+
+	resp, err := fxt.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http get: %w", err)
 	}
@@ -149,13 +221,22 @@ func (fxt *fxTwitter) Find(id string) (artworks.Artwork, error) {
 
 	videos := make([]Video, 0, len(fxArtwork.Tweet.Media.Videos))
 	for _, v := range fxArtwork.Tweet.Media.Videos {
+		picked, err := fxt.pickVariant(ctx, v.URL, v.Variants)
+		if err != nil {
+			return nil, err
+		}
+
 		video := Video{
 			Preview: v.ThumbnailURL,
-			URL:     fxt.pickVariant(v.URL, v.Variants),
+			URL:     picked,
 		}
 
 		if video.URL == "" {
+			video.TooLarge = true
 			video.FallbackLink = fallbackLink(v.Variants)
+			if video.FallbackLink == "" {
+				video.FallbackLink = v.URL
+			}
 		}
 
 		videos = append(videos, video)

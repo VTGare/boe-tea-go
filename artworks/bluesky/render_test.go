@@ -1,6 +1,8 @@
 package bluesky
 
 import (
+	"context"
+
 	"github.com/VTGare/boe-tea-go/artworks"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -18,7 +20,7 @@ var _ = Describe("Render", func() {
 			Likes:             2,
 		}
 
-		rendered, err := a.Render()
+		rendered, err := a.Render(context.Background())
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rendered.Title).To(Equal("Name (user)"))

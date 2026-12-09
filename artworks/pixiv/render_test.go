@@ -1,6 +1,8 @@
 package pixiv
 
 import (
+	"context"
+
 	"github.com/VTGare/boe-tea-go/artworks"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -24,7 +26,7 @@ var _ = Describe("Render", func() {
 	}
 
 	It("shows pages with linked tags", func() {
-		rendered, err := artwork().Render()
+		rendered, err := artwork().Render(context.Background())
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rendered.Title).To(Equal("Title by Author"))
@@ -39,7 +41,7 @@ var _ = Describe("Render", func() {
 		a := artwork()
 		a.Images = nil
 
-		_, err := a.Render()
+		_, err := a.Render(context.Background())
 
 		Expect(err).To(MatchError(artworks.ErrArtworkNotFound))
 	})

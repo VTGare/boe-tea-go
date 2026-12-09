@@ -1,10 +1,13 @@
 package twitter
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,9 +20,13 @@ import (
 	"github.com/disgoorg/disgo/discord"
 )
 
+const videoDownloadTimeout = 45 * time.Second
+
 var (
 	ErrTweetNotFound  = errors.New("tweet not found")
 	ErrPrivateAccount = errors.New("unable to view this tweet because account is private")
+
+	defaultVideoClient = &http.Client{Timeout: videoDownloadTimeout}
 )
 
 type Twitter struct {
@@ -41,24 +48,25 @@ type Artwork struct {
 	Retweets    int
 	NSFW        bool
 	AIGenerated bool
+
+	videoClient *http.Client
 }
 
 type Video struct {
 	URL          string
 	Preview      string
 	FallbackLink string
+	TooLarge     bool
 }
 
 func New() artworks.Provider {
 	return &Twitter{
 		providers: []artworks.Provider{newFxTwitter()},
-		twitterMatcher: twitterMatcher{
-			regex: regexp.MustCompile(`^(?:mobile\.)?(?:(?:fix(?:up|v))?x|(?:[fv]x)?twitter)\.com$`),
-		},
+		regex:     regexp.MustCompile(`(?i)^(?:www\.|mobile\.)?(?:(?:fix(?:up|v))?x|(?:[fv]x)?twitter)\.com$`),
 	}
 }
 
-func (t *Twitter) Find(id string) (artworks.Artwork, error) {
+func (t *Twitter) Find(ctx context.Context, id string) (artworks.Artwork, error) {
 	return artworks.WrapError(t, func() (artworks.Artwork, error) {
 		var (
 			artwork artworks.Artwork
@@ -67,7 +75,7 @@ func (t *Twitter) Find(id string) (artworks.Artwork, error) {
 
 		for _, provider := range t.providers {
 			var err error
-			artwork, err = provider.Find(id)
+			artwork, err = provider.Find(ctx, id)
 			if errors.Is(err, ErrTweetNotFound) || errors.Is(err, ErrPrivateAccount) {
 				return nil, err
 			}
@@ -89,7 +97,9 @@ func (a *Artwork) StoreArtwork() *store.Artwork {
 
 	media = append(media, a.Photos...)
 	for _, video := range a.Videos {
-		media = append(media, video.Preview)
+		if video.Preview != "" {
+			media = append(media, video.Preview)
+		}
 	}
 
 	return &store.Artwork{
@@ -99,7 +109,7 @@ func (a *Artwork) StoreArtwork() *store.Artwork {
 	}
 }
 
-func (a *Artwork) Render() (artworks.Rendered, error) {
+func (a *Artwork) Render(ctx context.Context) (artworks.Rendered, error) {
 	if a.FullName == "" && a.Len() == 0 {
 		return artworks.Rendered{
 			Title:       "❎ Tweet doesn't exist.",
@@ -131,73 +141,137 @@ func (a *Artwork) Render() (artworks.Rendered, error) {
 		})
 	}
 
-	if len(a.Videos) > 0 {
-		files := make([]*discord.File, 0, len(a.Videos))
-		for _, video := range a.Videos {
-			if video.URL == "" {
-				if video.FallbackLink != "" {
-					rendered.Fields = append(rendered.Fields, artworks.RenderedField{
-						Name:   "Video",
-						Value:  fmt.Sprintf("[Click here](%v)", video.FallbackLink),
-						Inline: true,
-					})
-				}
-
-				continue
-			}
-
-			file, err := downloadVideo(video.URL)
-			if err != nil {
-				spool.RemoveFiles(files)
-
-				return artworks.Rendered{}, err
-			}
-
-			files = append(files, file)
-		}
-
-		rendered.Files = files
-
-		return rendered, nil
-	}
-
 	for _, photo := range a.Photos {
 		rendered.Images = append(rendered.Images, artworks.RenderedImage{Preview: photo})
 	}
 
+	var downloaded []*discord.File
+	ok := false
+	defer func() {
+		if !ok {
+			spool.RemoveFiles(downloaded)
+		}
+	}()
+
+	for _, video := range a.Videos {
+		if video.TooLarge || video.URL == "" {
+			addVideoFallback(&rendered, cmp.Or(video.FallbackLink, video.URL), video.Preview)
+			continue
+		}
+
+		file, err := a.downloadVideo(ctx, video.URL)
+		if err != nil {
+			if ctx.Err() != nil {
+				return artworks.Rendered{}, err
+			}
+
+			addVideoFallback(&rendered, cmp.Or(video.FallbackLink, video.URL), video.Preview)
+			continue
+		}
+
+		downloaded = append(downloaded, file)
+		rendered.Images = append(rendered.Images, artworks.RenderedImage{File: file})
+	}
+
+	ok = true
+
 	return rendered, nil
+}
+
+func addVideoFallback(rendered *artworks.Rendered, link, preview string) {
+	if link != "" {
+		rendered.Fields = append(rendered.Fields, artworks.RenderedField{
+			Name:   "Video",
+			Value:  fmt.Sprintf("[Click here](%v)", link),
+			Inline: true,
+		})
+	}
+
+	if preview != "" {
+		rendered.Images = append(rendered.Images, artworks.RenderedImage{Preview: preview})
+	}
 }
 
 func (a *Artwork) ID() string {
 	return a.id
 }
 
-func downloadVideo(fileURL string) (*discord.File, error) {
-	spool.Acquire()
-	defer spool.Release()
+func (a *Artwork) httpClient() *http.Client {
+	if a.videoClient != nil {
+		return a.videoClient
+	}
 
-	resp, err := http.Get(fileURL)
+	return defaultVideoClient
+}
+
+func (a *Artwork) downloadVideo(ctx context.Context, fileURL string) (*discord.File, error) {
+	release, err := spool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("error acquiring spool slot: %w", err)
+	}
+	defer release()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("error building twitter video request: %w", err)
+	}
+
+	resp, err := a.httpClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("error downloading twitter video: %w", err)
 	}
 	defer resp.Body.Close()
 
-	uri, err := url.Parse(fileURL)
-	if err != nil {
-		return nil, err
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("error downloading twitter video: unexpected status %v", resp.Status)
 	}
 
-	splits := strings.Split(uri.Path, "/")
+	name := videoFilename(fileURL)
+	ext := path.Ext(name)
+	if ext == "" || strings.ContainsAny(ext, `*\/ `) {
+		ext = ".mp4"
+	}
 
-	tmp, err := spool.Download("bt-video-*.mp4", resp.Body)
+	tmp, err := spool.Download("bt-video-*"+ext, resp.Body, maxVideoBytes)
 	if err != nil {
 		return nil, fmt.Errorf("error spooling twitter video: %w", err)
 	}
 
 	return &discord.File{
-		Name:   splits[len(splits)-1],
+		Name:   name,
 		Reader: tmp,
 	}, nil
+}
+
+func videoFilename(fileURL string) string {
+	uri, err := url.Parse(fileURL)
+	if err != nil || uri.Path == "" || strings.HasSuffix(uri.Path, "/") {
+		return "video.mp4"
+	}
+
+	base := path.Base(uri.Path)
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return "video.mp4"
+	}
+
+	name := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '/' || r == '\\' {
+			return -1
+		}
+
+		return r
+	}, base)
+
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return "video.mp4"
+	}
+
+	if path.Ext(name) == "" {
+		name += ".mp4"
+	}
+
+	return name
 }
 
 func (a *Artwork) URL() string {
@@ -205,9 +279,5 @@ func (a *Artwork) URL() string {
 }
 
 func (a *Artwork) Len() int {
-	if len(a.Videos) != 0 {
-		return 1
-	}
-
-	return len(a.Photos)
+	return len(a.Photos) + len(a.Videos)
 }

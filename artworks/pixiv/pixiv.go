@@ -1,7 +1,9 @@
 package pixiv
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"path"
 	"regexp"
 	"strconv"
@@ -12,6 +14,8 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/everpcpc/pixiv"
 )
+
+const httpTimeout = 15 * time.Second
 
 type Pixiv struct {
 	app       *pixiv.AppPixivAPI
@@ -50,14 +54,20 @@ func LoadAuth(authToken, refreshToken string) error {
 }
 
 func New(proxyHost string) artworks.Provider {
+	proxyHost = strings.TrimRight(strings.TrimSpace(proxyHost), "/")
 	if proxyHost == "" {
 		proxyHost = "https://boetea.dev"
+	} else {
+		lower := strings.ToLower(proxyHost)
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			proxyHost = "https://" + proxyHost
+		}
 	}
 
 	return &Pixiv{
-		app:       pixiv.NewApp(),
+		app:       pixiv.NewApp().WithClient(&http.Client{Timeout: httpTimeout}),
 		proxyHost: proxyHost,
-		regex:     regexp.MustCompile(`(?i)https?://(?:www\.)?pixiv\.net/(?:en/)?(?:artworks/|member_illust\.php\?)(?:mode=medium&)?(?:illust_id=)?([0-9]+)`),
+		regex:     regexp.MustCompile(`(?i)^https?://(?:www\.)?pixiv\.net/(?:en/)?(?:artworks/([0-9]+)(?:[/?#]|$)|member_illust\.php\?(?:[^#]*&)?illust_id=([0-9]+)(?:[&#?]|$))`),
 	}
 }
 
@@ -67,11 +77,25 @@ func (p *Pixiv) Match(s string) (string, bool) {
 		return "", false
 	}
 
-	return res[1], true
+	raw := res[1]
+	if raw == "" {
+		raw = res[2]
+	}
+
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return "", false
+	}
+
+	return strconv.FormatUint(n, 10), true
 }
 
-func (p *Pixiv) Find(id string) (artworks.Artwork, error) {
+func (p *Pixiv) Find(ctx context.Context, id string) (artworks.Artwork, error) {
 	return artworks.WrapError(p, func() (artworks.Artwork, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		i, err := strconv.ParseUint(id, 10, 64)
 		if err != nil {
 			return nil, err
@@ -110,7 +134,7 @@ func (p *Pixiv) buildArtwork(id string, illust *pixiv.Illust) (*Artwork, error) 
 		}
 	}
 
-	images := make([]*Image, 0, illust.PageCount)
+	images := make([]*Image, 0, max(illust.PageCount, 0))
 	if page := illust.MetaSinglePage; page != nil && page.OriginalImageURL != "" {
 		preview := ""
 		if illust.Images != nil {
@@ -170,7 +194,7 @@ func (a *Artwork) StoreArtwork() *store.Artwork {
 	}
 }
 
-func (a *Artwork) Render() (artworks.Rendered, error) {
+func (a *Artwork) Render(_ context.Context) (artworks.Rendered, error) {
 	if len(a.Images) == 0 {
 		return artworks.Rendered{}, artworks.ErrArtworkNotFound
 	}

@@ -1,6 +1,7 @@
 package deviant
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,8 +15,15 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 )
 
+const (
+	defaultBaseURL = "https://backend.deviantart.com"
+	httpTimeout    = 15 * time.Second
+)
+
 type DeviantArt struct {
-	regex *regexp.Regexp
+	regex   *regexp.Regexp
+	client  *http.Client
+	baseURL string
 }
 
 type Artwork struct {
@@ -63,18 +71,52 @@ type deviantEmbed struct {
 
 func New() artworks.Provider {
 	return &DeviantArt{
-		regex: regexp.MustCompile(`(?i)https?://(?:www\.)?deviantart\.com/\w.+/art/([\w\-]+)`),
+		regex:   regexp.MustCompile(`(?i)^https?://(?:www\.)?deviantart\.com/[^/?#]+/art/([\w-]+)(?:[/?#]|$)`),
+		client:  &http.Client{Timeout: httpTimeout},
+		baseURL: defaultBaseURL,
 	}
 }
 
-func (d *DeviantArt) Find(id string) (artworks.Artwork, error) {
+func (d *DeviantArt) httpClient() *http.Client {
+	if d.client != nil {
+		return d.client
+	}
+
+	return &http.Client{Timeout: httpTimeout}
+}
+
+func (d *DeviantArt) oembedURL(id string) string {
+	base := d.baseURL
+	if base == "" {
+		base = defaultBaseURL
+	}
+
+	return base + "/oembed?url=" + url.QueryEscape("deviantart.com/art/"+id)
+}
+
+func (d *DeviantArt) Find(ctx context.Context, id string) (artworks.Artwork, error) {
 	return artworks.WrapError(d, func() (artworks.Artwork, error) {
-		reqURL := "https://backend.deviantart.com/oembed?url=" + url.QueryEscape("deviantart.com/art/"+id)
-		resp, err := http.Get(reqURL)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.oembedURL(id), nil)
+		if err != nil {
+			return nil, err
+		}
+
+		resp, err := d.httpClient().Do(req)
 		if err != nil {
 			return nil, err
 		}
 		defer resp.Body.Close()
+
+		switch resp.StatusCode {
+		case http.StatusOK:
+			break
+		case http.StatusNotFound:
+			return nil, artworks.ErrArtworkNotFound
+		case http.StatusTooManyRequests:
+			return nil, artworks.ErrRateLimited
+		default:
+			return nil, fmt.Errorf("unexpected response status: %v", resp.Status)
+		}
 
 		var res deviantEmbed
 		err = json.NewDecoder(resp.Body).Decode(&res)
@@ -82,28 +124,50 @@ func (d *DeviantArt) Find(id string) (artworks.Artwork, error) {
 			return nil, err
 		}
 
+		authorURL := strings.TrimRight(res.AuthorURL, "/")
+		artURL := "https://www.deviantart.com/art/" + id
+		if authorURL != "" {
+			artURL = authorURL + "/art/" + id
+		}
+
 		artwork := &Artwork{
 			Title: res.Title,
 			Author: &Author{
 				Name: res.AuthorName,
-				URL:  res.AuthorURL,
+				URL:  authorURL,
 			},
 			ImageURL:     res.URL,
 			ThumbnailURL: res.ThumbnailURL,
-			Tags:         strings.Split(res.Tags, ", "),
+			Tags:         parseTags(res.Tags),
 			Views:        res.Community.Statistics.Attributes.Views,
 			Favorites:    res.Community.Statistics.Attributes.Favorites,
 			Comments:     res.Community.Statistics.Attributes.Comments,
 			CreatedAt:    res.Pubdate,
 
 			id:  id,
-			url: res.AuthorURL + "/art/" + id,
+			url: artURL,
 		}
 
 		artwork.AIGenerated = artworks.IsAIGenerated(artwork.Tags...)
 
 		return artwork, nil
 	})
+}
+
+func parseTags(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+
+	parts := strings.Split(raw, ",")
+	tags := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if tag := strings.TrimSpace(part); tag != "" {
+			tags = append(tags, tag)
+		}
+	}
+
+	return tags
 }
 
 func (d *DeviantArt) Match(s string) (string, bool) {
@@ -119,7 +183,7 @@ func (*DeviantArt) Info() artworks.Info {
 	return artworks.Info{Key: "deviantart", Label: "DeviantArt", Aliases: []string{"deviant"}}
 }
 
-func (a *Artwork) Render() (artworks.Rendered, error) {
+func (a *Artwork) Render(_ context.Context) (artworks.Rendered, error) {
 	author := ""
 	if a.Author != nil {
 		author = a.Author.Name

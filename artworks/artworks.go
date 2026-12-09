@@ -1,6 +1,7 @@
 package artworks
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 type Provider interface {
 	Info() Info
 	Match(url string) (string, bool)
-	Find(id string) (Artwork, error)
+	Find(ctx context.Context, id string) (Artwork, error)
 }
 
 // Info describes a provider to guild settings.
@@ -39,17 +40,18 @@ func SourceKey(p Provider, url string) (string, bool) {
 
 type Artwork interface {
 	StoreArtwork() *store.Artwork
-	Render() (Rendered, error)
+	Render(ctx context.Context) (Rendered, error)
 	ID() string
 	URL() string
 	Len() int
 }
 
 // RenderedImage is a single page. If Original is set, the page gets an
-// "Original quality" link.
+// "Original quality" link. If File is set, it is attached to that page's message.
 type RenderedImage struct {
 	Preview  string
 	Original string
+	File     *discord.File
 }
 
 // RenderedField is an extra name/value line on the embed.
@@ -74,6 +76,7 @@ type Rendered struct {
 }
 
 var markdownEscaper = strings.NewReplacer(
+	`\`, `\\`,
 	".", `\.`,
 	"-", `\-`,
 	"_", `\_`,
@@ -83,6 +86,9 @@ var markdownEscaper = strings.NewReplacer(
 	"<", `\<`,
 	">", `\>`,
 	"*", `\*`,
+	"`", "\\`",
+	"[", `\[`,
+	"]", `\]`,
 )
 
 func EscapeMarkdown(content string) string {

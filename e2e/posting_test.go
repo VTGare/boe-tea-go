@@ -302,7 +302,7 @@ var _ = Describe("Posting", func() {
 		spool.Configure(spool.Config{Dir: dir})
 		DeferCleanup(func() { spool.Configure(spool.DefaultConfig()) })
 
-		file, err := spool.Download("bt-video-*.mp4", strings.NewReader("e2e-video-payload"))
+		file, err := spool.Download("bt-video-*.mp4", strings.NewReader("e2e-video-payload"), 10*1024*1024)
 		Expect(err).NotTo(HaveOccurred())
 
 		stub := newStubProvider()

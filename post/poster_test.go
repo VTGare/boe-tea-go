@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/VTGare/boe-tea-go/artworks"
@@ -12,6 +14,7 @@ import (
 	"github.com/VTGare/boe-tea-go/artworks/render"
 	"github.com/VTGare/boe-tea-go/artworks/twitter"
 	"github.com/VTGare/boe-tea-go/internal/sender"
+	"github.com/VTGare/boe-tea-go/internal/spool"
 	"github.com/VTGare/boe-tea-go/repost"
 	"github.com/VTGare/boe-tea-go/store"
 
@@ -27,10 +30,11 @@ var _ = Describe("Generating messages", func() {
 	It("returns no bundles without artworks", func() {
 		poster := &Poster{}
 
-		bundles, err := poster.generateMessages(&store.Guild{}, nil, Post{}, runOpts{})
+		built, err := poster.buildMessages(context.Background(), &store.Guild{}, nil, Post{}, runOpts{})
+		defer built.Close()
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(bundles).To(BeEmpty())
+		Expect(built.bundles).To(BeEmpty())
 	})
 })
 
@@ -316,7 +320,7 @@ var _ = Describe("Delivering artwork", func() {
 	})
 
 	It("records one bundle per artwork with its artwork ID", func() {
-		delivered, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 			&stubArtwork{id: "b", images: 2},
 		), run, runOpts{})
@@ -333,7 +337,7 @@ var _ = Describe("Delivering artwork", func() {
 	It("drops every message when the sender skips", func() {
 		deps.fake.Skip = true
 
-		delivered, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 		), run, runOpts{})
 
@@ -345,7 +349,7 @@ var _ = Describe("Delivering artwork", func() {
 	It("joins send failures instead of swallowing them", func() {
 		deps.fake.SendErr = errors.New("boom")
 
-		delivered, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 		), run, runOpts{})
 
@@ -357,7 +361,7 @@ var _ = Describe("Delivering artwork", func() {
 		guild.Posting.Reactions = true
 		defer func() { guild.Posting.Reactions = false }()
 
-		delivered, err := poster.deliver(guild, testChannelID, testItems(
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 		), run, runOpts{})
 
@@ -371,7 +375,7 @@ var _ = Describe("Delivering artwork", func() {
 	})
 
 	It("references the triggering message on every page", func() {
-		_, err := poster.deliver(guild, testChannelID, testItems(
+		_, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 1},
 		), run, runOpts{})
 
@@ -508,17 +512,18 @@ var _ = Describe("Keeping artwork with its pages", func() {
 		poster, _ := newTestPoster()
 		guild := &store.Guild{ID: testGuildID.String()}
 
-		bundles, err := poster.generateMessages(guild, testItems(
+		built, err := poster.buildMessages(context.Background(), guild, testItems(
 			&stubArtwork{id: "a", images: 1},
 			&stubArtwork{id: "b", images: 2},
 		), newTestRun(), runOpts{})
+		defer built.Close()
 
 		Expect(err).NotTo(HaveOccurred())
-		Expect(bundles).To(HaveLen(2))
-		Expect(bundles[0].ID).To(Equal("a"))
-		Expect(bundles[0].Sends).To(HaveLen(1))
-		Expect(bundles[1].ID).To(Equal("b"))
-		Expect(bundles[1].Sends).To(HaveLen(2))
+		Expect(built.bundles).To(HaveLen(2))
+		Expect(built.bundles[0].ID).To(Equal("a"))
+		Expect(built.bundles[0].Sends).To(HaveLen(1))
+		Expect(built.bundles[1].ID).To(Equal("b"))
+		Expect(built.bundles[1].Sends).To(HaveLen(2))
 	})
 })
 
@@ -1073,5 +1078,145 @@ var _ = Describe("Fetching in order, once each", func() {
 		Expect(results.items).To(HaveLen(1))
 		Expect(results.matched).To(Equal(1))
 		Expect(provider.findCalls()).To(HaveLen(1))
+	})
+})
+
+var _ = Describe("Spooled file cleanup", func() {
+	var (
+		poster *Poster
+		deps   *testDeps
+		dir    string
+		guild  *store.Guild
+		run    Post
+	)
+
+	spoolFile := func(name string) (*os.File, *discord.File) {
+		f, err := spool.Download("post-test-*.bin", strings.NewReader("payload-"+name), 1024)
+		Expect(err).NotTo(HaveOccurred())
+
+		return f, &discord.File{Name: name, Reader: f}
+	}
+
+	expectRemoved := func(files ...*os.File) {
+		for _, f := range files {
+			_, statErr := f.Stat()
+			Expect(errors.Is(statErr, os.ErrClosed)).To(BeTrue())
+
+			_, osErr := os.Stat(f.Name())
+			Expect(errors.Is(osErr, os.ErrNotExist)).To(BeTrue())
+		}
+
+		entries, err := os.ReadDir(dir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(BeEmpty())
+	}
+
+	BeforeEach(func() {
+		poster, deps = newTestPoster()
+		dir = GinkgoT().TempDir()
+		spool.Configure(spool.Config{Dir: dir})
+		DeferCleanup(func() { spool.Configure(spool.DefaultConfig()) })
+
+		guild = &store.Guild{ID: testGuildID.String(), Posting: store.Posting{Limit: 10}}
+		run = newTestRun()
+	})
+
+	It("cleans up earlier spooled files when a later render fails", func() {
+		rawFile, dFile := spoolFile("video.mp4")
+		rawImg, dImg := spoolFile("page.png")
+
+		_, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "ok", images: 1, files: []*discord.File{dFile}, imageFiles: []*discord.File{dImg}},
+			&stubArtwork{id: "bad", images: 1, renderErr: errors.New("render boom")},
+		), run, runOpts{})
+
+		Expect(err).To(HaveOccurred())
+		Expect(deps.fake.Complex).To(BeEmpty())
+		expectRemoved(rawFile, rawImg)
+	})
+
+	It("cleans up earlier spooled files when a later render panics", func() {
+		rawFile, dFile := spoolFile("video.mp4")
+		rawImg, dImg := spoolFile("page.png")
+
+		Expect(func() {
+			_, _ = poster.deliver(context.Background(), guild, testChannelID, testItems(
+				&stubArtwork{id: "ok", images: 1, files: []*discord.File{dFile}, imageFiles: []*discord.File{dImg}},
+				&stubArtwork{id: "panic", images: 1, renderPanic: "render panic"},
+			), run, runOpts{})
+		}).To(Panic())
+
+		Expect(deps.fake.Complex).To(BeEmpty())
+		expectRemoved(rawFile, rawImg)
+	})
+
+	It("cleans up spooled files on pages dropped by applySkip", func() {
+		rawFile, dFile := spoolFile("video.mp4")
+		rawImg, dImg := spoolFile("page2.png")
+
+		run.Skip = SkipFilter{Mode: SkipModeInclude, Indices: map[int]struct{}{3: {}}}
+
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{
+				id:         "skip",
+				images:     3,
+				files:      []*discord.File{dFile},
+				imageFiles: []*discord.File{nil, dImg, nil},
+			},
+		), run, runOpts{})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(delivered.pages).To(HaveLen(1))
+		expectRemoved(rawFile, rawImg)
+	})
+
+	It("cleans up spooled files on pages dropped by applyLimit", func() {
+		rawFile, dFile := spoolFile("video.mp4")
+		rawImg, dImg := spoolFile("page2.png")
+
+		guild.Posting.Limit = 1
+
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{
+				id:         "limit",
+				images:     2,
+				files:      []*discord.File{dFile},
+				imageFiles: []*discord.File{nil, dImg},
+			},
+		), run, runOpts{})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(delivered.pages).To(HaveLen(1))
+		expectRemoved(rawFile, rawImg)
+	})
+
+	It("cleans up spooled files when SendComplex returns ErrSkipped", func() {
+		rawFile, dFile := spoolFile("video.mp4")
+		rawImg, dImg := spoolFile("page.png")
+
+		deps.fake.Skip = true
+
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "skip-send", images: 1, files: []*discord.File{dFile}, imageFiles: []*discord.File{dImg}},
+		), run, runOpts{})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(delivered.pages).To(BeEmpty())
+		expectRemoved(rawFile, rawImg)
+	})
+
+	It("cleans up spooled files when SendComplex returns an error", func() {
+		rawFile, dFile := spoolFile("video.mp4")
+		rawImg, dImg := spoolFile("page.png")
+
+		deps.fake.SendErr = errors.New("send boom")
+
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "err-send", images: 1, files: []*discord.File{dFile}, imageFiles: []*discord.File{dImg}},
+		), run, runOpts{})
+
+		Expect(err).To(HaveOccurred())
+		Expect(delivered.pages).To(BeEmpty())
+		expectRemoved(rawFile, rawImg)
 	})
 })

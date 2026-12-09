@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/VTGare/boe-tea-go/internal/spool"
 	gt "github.com/VTGare/gumi/v2/gumitest"
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
@@ -255,6 +257,141 @@ var _ = Describe("DiscordSender sends", func() {
 
 		Expect(d.DeleteMessage(gt.ChannelID, 1)).NotTo(Succeed())
 		Expect(api.Requests()).To(HaveLen(1))
+	})
+
+	It("sets a nonce with enforce_nonce when the caller leaves it empty", func() {
+		c := newTestClient()
+		rec := gt.Attach(c)
+		d := NewDiscordSender(context.Background(), c, nil)
+		d.backoff = time.Millisecond
+
+		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Content: "hello"})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.Requests()).To(HaveLen(1))
+		Expect(rec.Requests()[0].Body).To(HaveKey("nonce"))
+		Expect(rec.Requests()[0].Body["nonce"]).NotTo(BeEmpty())
+		Expect(rec.Requests()[0].Body).To(HaveKeyWithValue("enforce_nonce", true))
+	})
+
+	It("preserves an explicit caller nonce", func() {
+		c := newTestClient()
+		rec := gt.Attach(c)
+		d := NewDiscordSender(context.Background(), c, nil)
+		d.backoff = time.Millisecond
+
+		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{
+			Content: "hello",
+			Nonce:   "caller-nonce",
+		})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rec.Requests()).To(HaveLen(1))
+		Expect(rec.Requests()[0].Body).To(HaveKeyWithValue("nonce", "caller-nonce"))
+		Expect(rec.Requests()[0].Body).NotTo(HaveKey("enforce_nonce"))
+	})
+
+	It("rewinds file readers and ignores nil entries", func() {
+		r := strings.NewReader("payload")
+		_, err := io.ReadAll(r)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(func() {
+			rewind([]*discord.File{nil, discord.NewFile("a.txt", "", r), nil})
+		}).NotTo(Panic())
+
+		data, err := io.ReadAll(r)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(data)).To(Equal("payload"))
+	})
+
+	It("stops retrying promptly when its context is cancelled during backoff", func() {
+		c := newTestClient()
+		api := &discordAPI{statuses: []int{http.StatusBadGateway, http.StatusBadGateway}}
+		c.Rest.HTTPClient().Transport = api
+
+		ctx, cancel := context.WithCancel(context.Background())
+		d := NewDiscordSender(ctx, c, nil)
+		d.backoff = 10 * time.Second
+
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+
+		start := time.Now()
+		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Content: "hello"})
+
+		Expect(err).To(HaveOccurred())
+		Expect(time.Since(start)).To(BeNumerically("<", time.Second))
+		Expect(api.Requests()).To(HaveLen(1))
+	})
+})
+
+var _ = Describe("DiscordSender spool cleanup", func() {
+	var dir string
+
+	BeforeEach(func() {
+		dir = GinkgoT().TempDir()
+		spool.Configure(spool.Config{MaxConcurrent: 1, Dir: dir})
+		DeferCleanup(func() { spool.Configure(spool.DefaultConfig()) })
+	})
+
+	expectRemoved := func(f *os.File) {
+		_, statErr := f.Stat()
+		Expect(errors.Is(statErr, os.ErrClosed)).To(BeTrue())
+
+		_, osErr := os.Stat(f.Name())
+		Expect(errors.Is(osErr, os.ErrNotExist)).To(BeTrue())
+
+		entries, err := os.ReadDir(dir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(BeEmpty())
+	}
+
+	It("removes spooled files when skipping due to missing attach permission", func() {
+		d, api := newTestSender(newTestClient(denyEveryone(discord.PermissionAttachFiles)))
+
+		f, err := spool.Download("sender-test-*.mp4", strings.NewReader("video"), 1024)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = d.SendComplex(gt.ChannelID, discord.MessageCreate{
+			Files: []*discord.File{{Name: "v.mp4", Reader: f}},
+		})
+
+		Expect(err).To(MatchError(ErrSkipped))
+		Expect(api.Requests()).To(BeEmpty())
+		expectRemoved(f)
+	})
+
+	It("removes spooled files and returns an error when context is cancelled while spool slots are full", func() {
+		release, err := spool.Acquire(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		defer release()
+
+		c := newTestClient()
+		api := &discordAPI{}
+		c.Rest.HTTPClient().Transport = api
+
+		ctx, cancel := context.WithCancel(context.Background())
+		d := NewDiscordSender(ctx, c, nil)
+		d.backoff = time.Millisecond
+
+		f, err := spool.Download("sender-test-*.mp4", strings.NewReader("video"), 1024)
+		Expect(err).NotTo(HaveOccurred())
+
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+
+		_, err = d.SendComplex(gt.ChannelID, discord.MessageCreate{
+			Files: []*discord.File{{Name: "v.mp4", Reader: f}},
+		})
+
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+		Expect(api.Requests()).To(BeEmpty())
+		expectRemoved(f)
 	})
 })
 

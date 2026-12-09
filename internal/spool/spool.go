@@ -1,12 +1,18 @@
 package spool
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 
 	"github.com/disgoorg/disgo/discord"
 )
+
+var ErrTooLarge = errors.New("spooled file exceeds max size")
 
 // Config limits how many media payloads are in flight and where they're
 // spooled on disk. Files are deleted right after sending, so nothing
@@ -20,6 +26,8 @@ type Config struct {
 
 // DefaultMaxConcurrent is the default Config.MaxConcurrent.
 const DefaultMaxConcurrent = 5
+
+const filePrefix = "bt-"
 
 // DefaultDir returns the built-in spool directory.
 func DefaultDir() string {
@@ -35,9 +43,18 @@ func DefaultConfig() Config {
 }
 
 var (
+	mu    sync.RWMutex
 	slots = make(chan struct{}, DefaultMaxConcurrent)
 	dir   = DefaultDir()
 )
+
+func currentDir() string {
+	mu.RLock()
+	d := dir
+	mu.RUnlock()
+
+	return d
+}
 
 // Configure applies the config, using defaults for zero values, creates
 // the directory and deletes files left over from earlier runs. Call it
@@ -50,48 +67,75 @@ func Configure(c Config) Config {
 	}
 
 	if c.Dir != "" {
-		defaults.Dir = c.Dir
+		defaults.Dir = filepath.Clean(c.Dir)
 	}
 
+	mu.Lock()
 	slots = make(chan struct{}, defaults.MaxConcurrent)
 	dir = defaults.Dir
+	mu.Unlock()
 
-	_ = os.MkdirAll(dir, 0o755)
+	_ = os.MkdirAll(defaults.Dir, 0o700)
 	Sweep()
 
 	return defaults
 }
 
-// Acquire waits for a free payload slot, so big uploads queue up instead
-// of piling up in memory.
-func Acquire() {
-	slots <- struct{}{}
-}
+// Acquire waits for a free payload slot and returns a release function
+// bound to the slot channel that was acquired.
+func Acquire(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-// Release frees a payload slot acquired with Acquire.
-func Release() {
-	<-slots
+	mu.RLock()
+	ch := slots
+	mu.RUnlock()
+
+	select {
+	case ch <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-ch })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // TempFile creates a spooled temp file.
 func TempFile(pattern string) (*os.File, error) {
-	_ = os.MkdirAll(dir, 0o755)
+	d := currentDir()
+	_ = os.MkdirAll(d, 0o700)
 
-	return os.CreateTemp(dir, pattern)
+	return os.CreateTemp(d, pattern)
 }
 
 // Download streams src to a spooled temp file and rewinds it for
-// reading.
-func Download(pattern string, src io.Reader) (*os.File, error) {
+// reading. When maxBytes > 0, payloads larger than maxBytes fail with
+// ErrTooLarge and leave no file behind.
+func Download(pattern string, src io.Reader, maxBytes int64) (*os.File, error) {
 	tmp, err := TempFile(pattern)
 	if err != nil {
 		return nil, err
 	}
 
-	if _, err := io.Copy(tmp, src); err != nil {
+	reader := src
+	if maxBytes > 0 {
+		reader = io.LimitReader(src, maxBytes+1)
+	}
+
+	written, err := io.Copy(tmp, reader)
+	if err != nil {
 		tmp.Close()
 		Remove(tmp.Name())
 		return nil, err
+	}
+
+	if maxBytes > 0 && written > maxBytes {
+		tmp.Close()
+		Remove(tmp.Name())
+		return nil, ErrTooLarge
 	}
 
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
@@ -105,7 +149,7 @@ func Download(pattern string, src io.Reader) (*os.File, error) {
 
 // Remove deletes path. It is a no-op for paths outside the spool directory.
 func Remove(path string) {
-	if filepath.Dir(path) != dir {
+	if filepath.Dir(path) != currentDir() {
 		return
 	}
 
@@ -115,6 +159,8 @@ func Remove(path string) {
 // RemoveFiles closes and deletes the spooled files backing the given
 // discord files. Files that were not spooled are left alone.
 func RemoveFiles(files []*discord.File) {
+	d := currentDir()
+
 	for _, file := range files {
 		if file == nil {
 			continue
@@ -125,24 +171,29 @@ func RemoveFiles(files []*discord.File) {
 			continue
 		}
 
+		if filepath.Dir(spooled.Name()) != d {
+			continue
+		}
+
 		spooled.Close()
-		Remove(spooled.Name())
+		_ = os.Remove(spooled.Name())
 	}
 }
 
-// Sweep deletes everything in the spool directory. It runs at startup,
-// when nothing there can still be in use.
+// Sweep deletes leftover spool files from previous runs.
 func Sweep() {
-	entries, err := os.ReadDir(dir)
+	d := currentDir()
+
+	entries, err := os.ReadDir(d)
 	if err != nil {
 		return
 	}
 
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), filePrefix) {
 			continue
 		}
 
-		_ = os.Remove(filepath.Join(dir, entry.Name()))
+		_ = os.Remove(filepath.Join(d, entry.Name()))
 	}
 }

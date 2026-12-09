@@ -1,6 +1,8 @@
 package bluesky
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,7 +16,10 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 )
 
-const defaultBaseURL = "https://public.api.bsky.app"
+const (
+	defaultBaseURL = "https://public.api.bsky.app"
+	httpTimeout    = 15 * time.Second
+)
 
 type Bluesky struct {
 	regex   *regexp.Regexp
@@ -37,15 +42,7 @@ type Post struct {
 		Avatar      string    `json:"avatar,omitempty"`
 		CreatedAt   time.Time `json:"createdAt,omitempty"`
 	} `json:"author,omitempty"`
-	Embed struct {
-		Type      EmbedType `json:"$type,omitempty"`
-		Playlist  string    `json:"playlist,omitempty"`  // For videos
-		Thumbnail string    `json:"thumbnail,omitempty"` // For videos
-		Images    []struct {
-			Thumb    string `json:"thumb,omitempty"`
-			Fullsize string `json:"fullsize,omitempty"`
-		} `json:"images,omitempty"`
-	} `json:"embed,omitempty"`
+	Embed  Embed `json:"embed,omitempty"`
 	Record struct {
 		Facets []struct {
 			Features []struct {
@@ -63,11 +60,23 @@ type Post struct {
 	IndexedAt   time.Time `json:"indexedAt,omitempty"`
 }
 
+type Embed struct {
+	Type      EmbedType `json:"$type,omitempty"`
+	Playlist  string    `json:"playlist,omitempty"`
+	Thumbnail string    `json:"thumbnail,omitempty"`
+	Images    []struct {
+		Thumb    string `json:"thumb,omitempty"`
+		Fullsize string `json:"fullsize,omitempty"`
+	} `json:"images,omitempty"`
+	Media *Embed `json:"media,omitempty"`
+}
+
 type EmbedType string
 
 const (
-	EmbedTypeVideo EmbedType = "app.bsky.embed.video#view"
-	EmbedTypeImage EmbedType = "app.bsky.embed.images#view"
+	EmbedTypeVideo           EmbedType = "app.bsky.embed.video#view"
+	EmbedTypeImage           EmbedType = "app.bsky.embed.images#view"
+	EmbedTypeRecordWithMedia EmbedType = "app.bsky.embed.recordWithMedia#view"
 )
 
 type Artwork struct {
@@ -92,7 +101,7 @@ func New() *Bluesky {
 		// Handles and DIDs (including did:web host:port using %3A) never contain
 		// query, fragment, whitespace, or path characters.
 		regex:   regexp.MustCompile(`(?i)^https://(?:www\.)?bsky\.app/profile/([A-Za-z0-9](?:[A-Za-z0-9._:-]|%3A)*)/post/([A-Za-z0-9_-]+)(?:[/?#]|$)`),
-		client:  http.DefaultClient,
+		client:  &http.Client{Timeout: httpTimeout},
 		baseURL: defaultBaseURL,
 	}
 }
@@ -123,14 +132,19 @@ func (b *Bluesky) threadURL(did, key string) string {
 	return base + "/xrpc/app.bsky.feed.getPostThread?" + params.Encode()
 }
 
-func (b *Bluesky) Find(id string) (artworks.Artwork, error) {
+func (b *Bluesky) Find(ctx context.Context, id string) (artworks.Artwork, error) {
 	return artworks.WrapError(b, func() (artworks.Artwork, error) {
 		did, key, ok := splitID(id)
 		if !ok {
 			return nil, artworks.ErrArtworkNotFound
 		}
 
-		resp, err := b.client.Get(b.threadURL(did, key))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.threadURL(did, key), nil)
+		if err != nil {
+			return nil, fmt.Errorf("http request: %w", err)
+		}
+
+		resp, err := b.client.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("http get: %w", err)
 		}
@@ -139,11 +153,10 @@ func (b *Bluesky) Find(id string) (artworks.Artwork, error) {
 		switch resp.StatusCode {
 		case http.StatusOK:
 			break
-
-		case http.StatusBadRequest:
-			fallthrough
-		case http.StatusInternalServerError:
+		case http.StatusBadRequest, http.StatusNotFound:
 			return nil, artworks.ErrArtworkNotFound
+		case http.StatusTooManyRequests:
+			return nil, artworks.ErrRateLimited
 		default:
 			return nil, fmt.Errorf("unexpected response status: %v", resp.Status)
 		}
@@ -168,16 +181,7 @@ func (b *Bluesky) Find(id string) (artworks.Artwork, error) {
 			}
 		}
 
-		var images []string
-		switch decoded.Thread.Post.Embed.Type {
-		case EmbedTypeVideo:
-			images = []string{decoded.Thread.Post.Embed.Thumbnail}
-		case EmbedTypeImage:
-			images = make([]string, 0, len(decoded.Thread.Post.Embed.Images))
-			for _, image := range decoded.Thread.Post.Embed.Images {
-				images = append(images, image.Fullsize)
-			}
-		}
+		images := extractEmbedImages(&decoded.Thread.Post.Embed)
 
 		return &Artwork{
 			id:  id,
@@ -194,9 +198,41 @@ func (b *Bluesky) Find(id string) (artworks.Artwork, error) {
 			Reposts:     decoded.Thread.Post.RepostCount,
 			Replies:     decoded.Thread.Post.ReplyCount,
 			CreatedAt:   decoded.Thread.Post.Record.CreatedAt,
-			AIGenerated: false,
+			AIGenerated: artworks.IsAIGenerated(tags...),
 		}, nil
 	})
+}
+
+func extractEmbedImages(embed *Embed) []string {
+	if embed == nil {
+		return nil
+	}
+
+	switch embed.Type {
+	case EmbedTypeVideo:
+		if embed.Thumbnail == "" {
+			return nil
+		}
+
+		return []string{embed.Thumbnail}
+	case EmbedTypeImage:
+		images := make([]string, 0, len(embed.Images))
+		for _, image := range embed.Images {
+			if src := cmp.Or(image.Fullsize, image.Thumb); src != "" {
+				images = append(images, src)
+			}
+		}
+
+		return images
+	case EmbedTypeRecordWithMedia:
+		if embed.Media != nil && embed.Media.Type != EmbedTypeRecordWithMedia {
+			return extractEmbedImages(embed.Media)
+		}
+
+		return nil
+	default:
+		return nil
+	}
 }
 
 func (b *Bluesky) Match(rawURL string) (string, bool) {
@@ -205,10 +241,28 @@ func (b *Bluesky) Match(rawURL string) (string, bool) {
 		return "", false
 	}
 
-	return res[1] + ":" + res[2], true
+	actor := strings.ToLower(res[1])
+	if rest, ok := strings.CutPrefix(actor, "did%3a"); ok {
+		actor = "did:" + rest
+	}
+
+	if rest, ok := strings.CutPrefix(actor, "did:plc%3a"); ok {
+		actor = "did:plc:" + rest
+	} else if rest, ok := strings.CutPrefix(actor, "did:web%3a"); ok {
+		actor = "did:web:" + rest
+	}
+
+	// Only did:web host:port encoding uses %3A inside the DID itself.
+	if rest, ok := strings.CutPrefix(actor, "did:web:"); ok {
+		actor = "did:web:" + strings.ReplaceAll(rest, "%3a", "%3A")
+	} else if strings.Contains(actor, "%") {
+		return "", false
+	}
+
+	return actor + ":" + res[2], true
 }
 
-func (a *Artwork) Render() (artworks.Rendered, error) {
+func (a *Artwork) Render(_ context.Context) (artworks.Rendered, error) {
 	rendered := artworks.Rendered{
 		Title:           fmt.Sprintf("%v (%v)", a.AuthorDisplayName, a.AuthorHandle),
 		URL:             a.url,

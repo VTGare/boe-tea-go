@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/VTGare/boe-tea-go/internal/spool"
@@ -17,9 +18,18 @@ import (
 )
 
 const (
-	defaultRetries = 3
-	defaultBackoff = 500 * time.Millisecond
+	defaultRetries      = 3
+	defaultBackoff      = 500 * time.Millisecond
+	spoolAcquireTimeout = 60 * time.Second
 )
+
+var nonceSeq atomic.Uint64
+
+func nextNonce() string {
+	id := uint64(snowflake.New(time.Now())) | (nonceSeq.Add(1) & 0x3fffff)
+
+	return snowflake.ID(id).String()
+}
 
 type DiscordSender struct {
 	ctx    context.Context
@@ -49,6 +59,10 @@ func NewDiscordSender(ctx context.Context, client *bot.Client, log *zap.SugaredL
 }
 
 func (d *DiscordSender) SendComplex(channelID snowflake.ID, message discord.MessageCreate) (*discord.Message, error) {
+	if len(message.Files) > 0 {
+		defer spool.RemoveFiles(message.Files)
+	}
+
 	required := SendPermissions
 	if len(message.Files) > 0 {
 		required |= discord.PermissionAttachFiles
@@ -62,10 +76,22 @@ func (d *DiscordSender) SendComplex(channelID snowflake.ID, message discord.Mess
 		d.log.With("error", err).Debug("permission lookup failed, attempting send")
 	}
 
+	baseCtx := d.baseCtx()
+
 	if len(message.Files) > 0 {
-		spool.Acquire()
-		defer spool.Release()
-		defer spool.RemoveFiles(message.Files)
+		acquireCtx, cancel := context.WithTimeout(baseCtx, spoolAcquireTimeout)
+		defer cancel()
+
+		release, err := spool.Acquire(acquireCtx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+
+	if message.Nonce == "" {
+		message.Nonce = nextNonce()
+		message.EnforceNonce = true
 	}
 
 	var msg *discord.Message
@@ -73,7 +99,7 @@ func (d *DiscordSender) SendComplex(channelID snowflake.ID, message discord.Mess
 		rewind(message.Files)
 
 		var err error
-		msg, err = d.client.Rest.CreateMessage(channelID, message)
+		msg, err = d.client.Rest.CreateMessage(channelID, message, rest.WithCtx(baseCtx))
 
 		return err
 	})
@@ -85,8 +111,10 @@ func (d *DiscordSender) SendComplex(channelID snowflake.ID, message discord.Mess
 }
 
 func (d *DiscordSender) DeleteMessage(channelID, messageID snowflake.ID) error {
+	baseCtx := d.baseCtx()
+
 	err := d.retry(func() error {
-		return d.client.Rest.DeleteMessage(channelID, messageID)
+		return d.client.Rest.DeleteMessage(channelID, messageID, rest.WithCtx(baseCtx))
 	})
 	if err != nil {
 		return fmt.Errorf("failed to delete message: %w", err)
@@ -96,8 +124,10 @@ func (d *DiscordSender) DeleteMessage(channelID, messageID snowflake.ID) error {
 }
 
 func (d *DiscordSender) AddReaction(channelID, messageID snowflake.ID, emoji string) error {
+	baseCtx := d.baseCtx()
+
 	err := d.retry(func() error {
-		return d.client.Rest.AddReaction(channelID, messageID, emoji)
+		return d.client.Rest.AddReaction(channelID, messageID, emoji, rest.WithCtx(baseCtx))
 	})
 	if err != nil {
 		return fmt.Errorf("failed to add reaction: %w", err)
@@ -111,10 +141,12 @@ func (d *DiscordSender) ChannelGuildID(channelID snowflake.ID) (snowflake.ID, er
 		return ch.GuildID(), nil
 	}
 
+	baseCtx := d.baseCtx()
+
 	var channel discord.Channel
 	err := d.retry(func() error {
 		var err error
-		channel, err = d.client.Rest.GetChannel(channelID)
+		channel, err = d.client.Rest.GetChannel(channelID, rest.WithCtx(baseCtx))
 
 		return err
 	})
@@ -130,8 +162,10 @@ func (d *DiscordSender) ChannelGuildID(channelID snowflake.ID) (snowflake.ID, er
 }
 
 func (d *DiscordSender) IsMember(guildID, userID snowflake.ID) (bool, error) {
+	baseCtx := d.baseCtx()
+
 	err := d.retry(func() error {
-		_, err := d.client.Rest.GetMember(guildID, userID)
+		_, err := d.client.Rest.GetMember(guildID, userID, rest.WithCtx(baseCtx))
 
 		return err
 	})
@@ -170,7 +204,7 @@ func (d *DiscordSender) Expire(message *discord.Message, after ...time.Duration)
 		defer timer.Stop()
 
 		select {
-		case <-d.ctx.Done():
+		case <-d.baseCtx().Done():
 			return
 		case <-timer.C:
 		}
@@ -207,9 +241,18 @@ func (d *DiscordSender) channelPerms(channelID snowflake.ID, permissions discord
 	return d.client.Caches.MemberPermissionsInChannel(ch, member).Has(permissions), nil
 }
 
+func (d *DiscordSender) baseCtx() context.Context {
+	if d.ctx != nil {
+		return d.ctx
+	}
+
+	return context.Background()
+}
+
 // retry repeats Discord's 5xx errors, which often pass on a second try.
 // DisGo itself only retries rate limits.
 func (d *DiscordSender) retry(do func() error) error {
+	baseCtx := d.baseCtx()
 	backoff := d.backoff
 
 	for attempt := 0; ; attempt++ {
@@ -218,7 +261,15 @@ func (d *DiscordSender) retry(do func() error) error {
 			return err
 		}
 
-		time.Sleep(backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-baseCtx.Done():
+			timer.Stop()
+
+			return err
+		case <-timer.C:
+		}
+
 		backoff *= 2
 	}
 }
@@ -227,6 +278,10 @@ func (d *DiscordSender) retry(do func() error) error {
 // only what's left.
 func rewind(files []*discord.File) {
 	for _, f := range files {
+		if f == nil {
+			continue
+		}
+
 		if s, ok := f.Reader.(io.Seeker); ok {
 			_, _ = s.Seek(0, io.SeekStart)
 		}

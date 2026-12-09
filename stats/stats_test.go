@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -27,7 +28,7 @@ func (fakeProvider) Match(_ string) (string, bool) {
 	return "", false
 }
 
-func (fakeProvider) Find(_ string) (artworks.Artwork, error) {
+func (fakeProvider) Find(_ context.Context, _ string) (artworks.Artwork, error) {
 	return nil, nil
 }
 

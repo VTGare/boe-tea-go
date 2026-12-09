@@ -423,7 +423,7 @@ func (s *stubArtwork) StoreArtwork() *store.Artwork {
 	return &store.Artwork{URL: s.url}
 }
 
-func (s *stubArtwork) Render() (artworks.Rendered, error) {
+func (s *stubArtwork) Render(context.Context) (artworks.Rendered, error) {
 	if s.renderErr != nil {
 		return artworks.Rendered{}, s.renderErr
 	}
@@ -493,7 +493,7 @@ func (p *stubProvider) Match(url string) (string, bool) {
 	return id, ok
 }
 
-func (p *stubProvider) Find(id string) (artworks.Artwork, error) {
+func (p *stubProvider) Find(_ context.Context, id string) (artworks.Artwork, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 

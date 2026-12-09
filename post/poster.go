@@ -104,7 +104,7 @@ func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, erro
 		errs = append(errs, fmt.Errorf("failed to fetch artworks: %w", err))
 	}
 
-	delivered, err := r.deliver(guild, run.ChannelID, fetched.items, run, opts)
+	delivered, err := r.deliver(ctx, guild, run.ChannelID, fetched.items, run, opts)
 	if err != nil {
 		if _, ok := errors.AsType[*renderError](err); ok {
 			errs = append(errs, err)

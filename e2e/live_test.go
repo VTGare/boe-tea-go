@@ -144,7 +144,7 @@ var _ = Describe("Live providers", func() {
 		id, ok := provider.Match(raw)
 		Expect(ok).To(BeTrue())
 
-		found, err := provider.Find(id)
+		found, err := provider.Find(ctx, id)
 		Expect(err).NotTo(HaveOccurred())
 
 		tweet, ok := found.(*twitter.Artwork)
@@ -182,11 +182,11 @@ var _ = Describe("Live providers", func() {
 		id, ok := provider.Match(raw)
 		Expect(ok).To(BeTrue())
 
-		found, err := provider.Find(id)
+		found, err := provider.Find(ctx, id)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(found.Len()).To(BeZero())
 
-		rendered, err := found.Render()
+		rendered, err := found.Render(ctx)
 		Expect(err).NotTo(HaveOccurred())
 
 		poster := livePoster(h, func(string) (string, artworks.Provider) { return id, provider })
