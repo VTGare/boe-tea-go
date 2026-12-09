@@ -598,6 +598,58 @@ var _ = Describe("Crossposting", func() {
 		Expect(deps.fake.Complex).To(HaveLen(2))
 		Expect(deps.fake.Complex[0].ChannelID).To(Equal(crossChannel))
 	})
+
+	It("skips target channels where the member cannot post without removing them", func() {
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+
+		deps.match = matchProvider(provider)
+		deps.guilds.guild = &store.Guild{ID: crossGuildID.String(), Posting: store.Posting{Limit: 10, Crosspost: true}}
+		deps.fake.DeniedPost = map[sender.ChannelMemberKey]bool{
+			{ChannelID: crossChannel, UserID: testAuthorID}: true,
+		}
+
+		sent, err := poster.Crosspost(context.Background(), newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(BeEmpty())
+		Expect(deps.fake.Complex).To(BeEmpty())
+		Expect(deps.users.deletions()).To(BeEmpty())
+	})
+
+	It("skips NSFW source to SFW target but allows NSFW to NSFW and SFW to any target", func() {
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+
+		deps.match = matchProvider(provider)
+		deps.guilds.guild = &store.Guild{ID: crossGuildID.String(), Posting: store.Posting{Limit: 10, Crosspost: true}}
+		deps.fake.NSFWChannels = map[snowflake.ID]bool{
+			testChannelID: true,
+			pairChannel:   true,
+		}
+
+		// NSFW source -> SFW crossChannel (skipped) + NSFW pairChannel (sent).
+		sent, err := poster.Crosspost(context.Background(), newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel, pairChannel))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(deps.fake.Complex).To(HaveLen(1))
+		Expect(deps.fake.Complex[0].ChannelID).To(Equal(pairChannel))
+
+		// SFW source -> both SFW crossChannel and NSFW pairChannel are allowed.
+		deps.fake.Complex = nil
+		deps.fake.NSFWChannels[testChannelID] = false
+
+		sent, err = poster.Crosspost(context.Background(), newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel, pairChannel))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(2))
+		Expect(deps.fake.Complex).To(HaveLen(2))
+	})
 })
 
 var _ = Describe("Sending posts", func() {

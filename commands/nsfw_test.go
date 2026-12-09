@@ -192,6 +192,17 @@ var _ = Describe("NSFW channel detection and /bookmarks list", func() {
 
 			Expect(isNSFWChannel(ctx, dmCh)).To(BeFalse())
 			Expect(warningEmbed(ctx, dmCh)).To(HaveLen(1))
+
+			nsfwThreadVal, ok := nsfwThread.(discord.GuildThread)
+			Expect(ok).To(BeTrue())
+			Expect(isNSFWChannel(ctx, &nsfwThreadVal)).To(BeTrue())
+
+			sfwThreadVal, ok := sfwThread.(discord.GuildThread)
+			Expect(ok).To(BeTrue())
+			Expect(isNSFWChannel(ctx, &sfwThreadVal)).To(BeFalse())
+
+			var nilThread *discord.GuildThread
+			Expect(isNSFWChannel(ctx, nilThread)).To(BeFalse())
 		})
 	})
 

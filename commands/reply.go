@@ -91,10 +91,25 @@ func fetchChannel(c *disgobot.Client, id snowflake.ID) (discord.Channel, error) 
 	return c.Rest.GetChannel(id)
 }
 
+func asGuildThread(ch discord.Channel) (*discord.GuildThread, bool) {
+	switch t := ch.(type) {
+	case discord.GuildThread:
+		return &t, true
+	case *discord.GuildThread:
+		return t, true
+	}
+
+	return nil, false
+}
+
 // isNSFWChannel reports whether ch is marked NSFW. Threads inherit the
 // flag from their parent channel because Discord omits it on threads.
 func isNSFWChannel(ctx *gumi.Context, ch discord.Channel) bool {
-	if th, ok := ch.(discord.GuildThread); ok {
+	if th, isThread := asGuildThread(ch); isThread {
+		if th == nil {
+			return false
+		}
+
 		parentID := th.ParentID()
 		if parentID == nil || ctx == nil {
 			return false
@@ -114,11 +129,11 @@ func isNSFWChannel(ctx *gumi.Context, ch discord.Channel) bool {
 	case discord.GuildForumChannel:
 		return c.NSFW
 	case *discord.GuildForumChannel:
-		return c.NSFW
+		return c != nil && c.NSFW
 	case discord.GuildMediaChannel:
 		return c.NSFW
 	case *discord.GuildMediaChannel:
-		return c.NSFW
+		return c != nil && c.NSFW
 	default:
 		return false
 	}

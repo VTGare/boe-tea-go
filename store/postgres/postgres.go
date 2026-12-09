@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/VTGare/boe-tea-go/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -14,7 +13,7 @@ import (
 
 const defaultMaxConns = 25
 
-type postgresStore struct {
+type Store struct {
 	pool *pgxpool.Pool
 
 	*artworkStore
@@ -41,7 +40,7 @@ func parsePoolConfig(dsn string) (*pgxpool.Config, error) {
 	return cfg, nil
 }
 
-func New(ctx context.Context, dsn string) (store.Store, error) {
+func New(ctx context.Context, dsn string) (*Store, error) {
 	cfg, err := parsePoolConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -58,7 +57,7 @@ func New(ctx context.Context, dsn string) (store.Store, error) {
 		return nil, fmt.Errorf("failed to ping postgres: %w", err)
 	}
 
-	return &postgresStore{
+	return &Store{
 		pool:          pool,
 		artworkStore:  &artworkStore{pool: pool},
 		userStore:     &userStore{pool: pool},
@@ -67,7 +66,7 @@ func New(ctx context.Context, dsn string) (store.Store, error) {
 	}, nil
 }
 
-func (p *postgresStore) Init(ctx context.Context) error {
+func (p *Store) Init(ctx context.Context) error {
 	if err := migrate(ctx, p.pool); err != nil {
 		return fmt.Errorf("failed to migrate postgres schema: %w", err)
 	}
@@ -75,11 +74,11 @@ func (p *postgresStore) Init(ctx context.Context) error {
 	return nil
 }
 
-func (p *postgresStore) Pool() *pgxpool.Pool {
+func (p *Store) Pool() *pgxpool.Pool {
 	return p.pool
 }
 
-func (p *postgresStore) Close(_ context.Context) error {
+func (p *Store) Close(_ context.Context) error {
 	p.pool.Close()
 
 	return nil

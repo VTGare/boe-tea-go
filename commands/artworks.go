@@ -39,7 +39,7 @@ func artworksGroup(b *bot.Bot) []*gumi.Command {
 			Description: "Sends a leaderboard of saved Boe Tea's artworks",
 			Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 10*time.Second),
 			Options: []*gumi.Option{
-				gumi.Integer("limit", "Leaderboard size, up to 100"),
+				gumi.Integer("limit", "Leaderboard size, up to 100").WithRange(1, 100),
 				gumi.String("during", "Only include recent artworks").WithChoices(
 					gumi.Choice{Name: "day", Value: "day"},
 					gumi.Choice{Name: "week", Value: "week"},
@@ -56,7 +56,7 @@ func artworksGroup(b *bot.Bot) []*gumi.Command {
 			Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 10*time.Second),
 			Options: []*gumi.Option{
 				gumi.String("query", "What to search for").Require(),
-				gumi.Integer("limit", "Result size, up to 100"),
+				gumi.Integer("limit", "Result size, up to 100").WithRange(1, 100),
 				gumi.String("sort", "How to sort results").WithChoices(
 					gumi.Choice{Name: "time", Value: "time"},
 					gumi.Choice{Name: "popularity", Value: "popularity"},
@@ -337,6 +337,10 @@ func warningEmbed(ctx *gumi.Context, ch discord.Channel) []discord.Embed {
 func leaderboard(b *bot.Bot) gumi.Handler {
 	return func(ctx *gumi.Context) error {
 		limit := ctx.Options.IntOr("limit", 100)
+		if limit < 1 {
+			return gumi.Errorf("Limit `%d` is too low. Please provide an integer between 1 and 100.", limit)
+		}
+
 		if limit > 100 {
 			return messages.ErrLimitTooHigh(limit)
 		}
@@ -376,10 +380,13 @@ func leaderboard(b *bot.Bot) gumi.Handler {
 
 func search(b *bot.Bot) gumi.Handler {
 	return func(ctx *gumi.Context) error {
-		// Remove $'s to sanitize the input
-		query := strings.ReplaceAll(ctx.Options.String("query"), "$", "")
+		query := ctx.Options.String("query")
 
 		limit := ctx.Options.IntOr("limit", 100)
+		if limit < 1 {
+			return gumi.Errorf("Limit `%d` is too low. Please provide an integer between 1 and 100.", limit)
+		}
+
 		if limit > 100 {
 			return messages.ErrLimitTooHigh(limit)
 		}

@@ -1,8 +1,11 @@
 package logger
 
 import (
+	"encoding/json"
 	"errors"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/getsentry/sentry-go"
 	. "github.com/onsi/ginkgo/v2"
@@ -11,6 +14,14 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+type typedNilError struct {
+	msg string
+}
+
+func (e *typedNilError) Error() string {
+	return e.msg
+}
+
 func TestLogger(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Logger Suite")
@@ -18,37 +29,42 @@ func TestLogger(t *testing.T) {
 
 var _ = Describe("sentryCore", func() {
 	var (
-		captured []*sentry.Event
-		log      *zap.Logger
+		captured   []*sentry.Event
+		flushCalls int
+		log        *zap.Logger
 	)
 
 	BeforeEach(func() {
 		captured = nil
-		core := newSentryCore(func(event *sentry.Event) *sentry.EventID {
-			captured = append(captured, event)
-			return nil
-		})
+		flushCalls = 0
+		core := newSentryCore(
+			func(event *sentry.Event) *sentry.EventID {
+				captured = append(captured, event)
+				return nil
+			},
+			func(time.Duration) bool {
+				flushCalls++
+				return true
+			},
+		)
 		log = zap.New(core)
 	})
 
-	It("ignores debug and info and captures warn, error, and dpanic with matching levels", func() {
+	It("ignores debug, info, and warn and captures error and dpanic", func() {
 		log.Debug("debug message")
 		log.Info("info message")
 		log.Warn("warn message")
 		log.Error("error message")
 		log.DPanic("dpanic message")
 
-		Expect(captured).To(HaveLen(3))
+		Expect(captured).To(HaveLen(2))
 
-		Expect(captured[0].Level).To(Equal(sentry.LevelWarning))
-		Expect(captured[0].Message).To(Equal("warn message"))
+		Expect(captured[0].Level).To(Equal(sentry.LevelError))
+		Expect(captured[0].Message).To(Equal("error message"))
 		Expect(captured[0].Contexts).To(BeEmpty())
 
-		Expect(captured[1].Level).To(Equal(sentry.LevelError))
-		Expect(captured[1].Message).To(Equal("error message"))
-
-		Expect(captured[2].Level).To(Equal(sentry.LevelFatal))
-		Expect(captured[2].Message).To(Equal("dpanic message"))
+		Expect(captured[1].Level).To(Equal(sentry.LevelFatal))
+		Expect(captured[1].Message).To(Equal("dpanic message"))
 	})
 
 	It("maps all zap levels to Sentry levels", func() {
@@ -87,9 +103,9 @@ var _ = Describe("sentryCore", func() {
 		childA := parent.With(zap.String("child", "a"))
 		childB := parent.With(zap.String("child", "b"))
 
-		childA.Warn("from a")
-		childB.Warn("from b")
-		parent.Warn("from parent")
+		childA.Error("from a")
+		childB.Error("from b")
+		parent.Error("from parent")
 
 		Expect(captured).To(HaveLen(3))
 		Expect(captured[0].Contexts["fields"]).To(Equal(sentry.Context{"scope": "root", "child": "a"}))
@@ -104,5 +120,83 @@ var _ = Describe("sentryCore", func() {
 		Expect(captured).To(HaveLen(1))
 		Expect(captured[0].Contexts["fields"]).To(HaveKey("stacktrace"))
 		Expect(captured[0].Contexts["fields"]["stacktrace"]).To(ContainSubstring("logger_test.go"))
+	})
+
+	It("sanitizes non-JSON-marshalable fields so events remain serializable", func() {
+		log.Error("bad fields",
+			zap.Any("fn", func() {}),
+			zap.Float64("nan", math.NaN()),
+			zap.Float64("inf", math.Inf(1)),
+			zap.Any("ch", make(chan int)),
+			zap.String("ok", "kept"),
+		)
+
+		Expect(captured).To(HaveLen(1))
+
+		fields := captured[0].Contexts["fields"]
+		Expect(fields["ok"]).To(Equal("kept"))
+		Expect(fields["fn"]).To(BeAssignableToTypeOf(""))
+		Expect(fields["nan"]).To(Equal("NaN"))
+		Expect(fields["inf"]).To(Equal("+Inf"))
+		Expect(fields["ch"]).To(BeAssignableToTypeOf(""))
+
+		_, err := json.Marshal(captured[0])
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("ignores typed-nil error fields without panicking", func() {
+		var nilErr *typedNilError
+
+		Expect(func() {
+			log.Error("typed nil", zap.Error(nilErr))
+			log.Sugar().With("error", nilErr).Error("typed nil sugar")
+		}).NotTo(Panic())
+
+		Expect(captured).To(HaveLen(2))
+		Expect(captured[0].Exception).To(BeEmpty())
+		Expect(captured[1].Exception).To(BeEmpty())
+	})
+
+	It("combines multiple error fields into one exception tree with unique IDs", func() {
+		first := errors.New("first error")
+		second := errors.New("second error")
+
+		log.With(zap.NamedError("cause", first)).Error("multiple failures", zap.Error(second))
+
+		Expect(captured).To(HaveLen(1))
+		excs := captured[0].Exception
+		Expect(len(excs)).To(BeNumerically(">=", 2))
+
+		seenIDs := make(map[int]struct{}, len(excs))
+		var values []string
+		for _, exc := range excs {
+			values = append(values, exc.Value)
+			if exc.Mechanism != nil {
+				Expect(seenIDs).NotTo(HaveKey(exc.Mechanism.ExceptionID))
+				seenIDs[exc.Mechanism.ExceptionID] = struct{}{}
+			}
+		}
+
+		Expect(values).To(ContainElements("first error", "second error"))
+	})
+
+	It("flushes on DPanic and higher levels but not on Error", func() {
+		log.Error("regular error")
+		Expect(flushCalls).To(Equal(0))
+
+		log.DPanic("fatal-like error")
+		Expect(flushCalls).To(Equal(1))
+
+		Expect(log.Sync()).To(Succeed())
+		Expect(flushCalls).To(Equal(2))
+	})
+
+	It("sets a distinct fingerprint when panic fields are present", func() {
+		log.Sugar().With("command", "art", "panic", "nil pointer").Error("recovered")
+		log.Sugar().With("command", "sauce", "panic", "index out of range").Error("recovered")
+
+		Expect(captured).To(HaveLen(2))
+		Expect(captured[0].Fingerprint).To(Equal([]string{"panic", "art", "nil pointer"}))
+		Expect(captured[1].Fingerprint).To(Equal([]string{"panic", "sauce", "index out of range"}))
 	})
 })

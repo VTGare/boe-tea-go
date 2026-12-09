@@ -180,6 +180,19 @@ var _ = Describe("empty ID guards", func() {
 
 		_, err = us.UpdateUser(ctx, &store.User{})
 		Expect(err).To(MatchError(store.ErrUserNotFound))
+
+		_, err = us.CreateCrosspostGroup(ctx, "u1", nil)
+		Expect(err).To(MatchError(errNilGroup))
+
+		_, err = us.CreateCrosspostPair(ctx, "u1", nil)
+		Expect(err).To(MatchError(errNilGroup))
+	})
+
+	It("guards artwork creation against nil input", func() {
+		as := &artworkStore{}
+
+		_, err := as.CreateArtwork(ctx, nil)
+		Expect(err).To(MatchError(errNilArtwork))
 	})
 
 	It("guards bookmark writes against missing user or artwork IDs", func() {

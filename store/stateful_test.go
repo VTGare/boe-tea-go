@@ -20,9 +20,11 @@ type stubBackend struct {
 	artworks    map[int]*Artwork
 	sourceIndex map[string]int
 
-	guildErr   error
-	userErr    error
-	artworkErr error
+	guildErr      error
+	guildWriteErr error
+	userErr       error
+	userWriteErr  error
+	artworkErr    error
 
 	guildReads     int
 	userReads      int
@@ -36,6 +38,7 @@ type stubBackend struct {
 	bookmarkErr error
 
 	onGuildRead   func()
+	onGuildWrite  func(*Guild)
 	onArtworkRead func()
 }
 
@@ -96,11 +99,21 @@ func (s *stubBackend) CreateGuild(_ context.Context, guildID string) (*Guild, er
 
 func (s *stubBackend) UpdateGuild(_ context.Context, guild *Guild) (*Guild, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	hook := s.onGuildWrite
+	err := s.guildWriteErr
 	s.guilds[guild.ID] = cloneGuild(guild)
+	out := cloneGuild(guild)
+	s.mu.Unlock()
 
-	return cloneGuild(guild), nil
+	if hook != nil {
+		hook(out)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return out, nil
 }
 
 func (s *stubBackend) AddArtChannels(_ context.Context, guildID string, channels []string) (*Guild, error) {
@@ -153,6 +166,9 @@ func (s *stubBackend) UpdateUser(_ context.Context, user *User) (*User, error) {
 	defer s.mu.Unlock()
 
 	s.users[user.ID] = cloneUser(user)
+	if s.userWriteErr != nil {
+		return nil, s.userWriteErr
+	}
 
 	return cloneUser(user), nil
 }
@@ -336,14 +352,14 @@ func (s *stubBackend) AddBookmark(_ context.Context, fav *Bookmark) (bool, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.bookmarkErr != nil {
-		return false, s.bookmarkErr
-	}
-
 	if s.bookmarkWon && fav != nil {
 		if a, ok := s.artworks[fav.ArtworkID]; ok {
 			a.Favorites++
 		}
+	}
+
+	if s.bookmarkErr != nil {
+		return false, s.bookmarkErr
 	}
 
 	return s.bookmarkWon, nil
@@ -353,14 +369,14 @@ func (s *stubBackend) DeleteBookmark(_ context.Context, fav *Bookmark) (bool, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.bookmarkErr != nil {
-		return false, s.bookmarkErr
-	}
-
 	if s.bookmarkWon && fav != nil {
 		if a, ok := s.artworks[fav.ArtworkID]; ok && a.Favorites > 0 {
 			a.Favorites--
 		}
+	}
+
+	if s.bookmarkErr != nil {
+		return false, s.bookmarkErr
 	}
 
 	return s.bookmarkWon, nil
@@ -415,7 +431,7 @@ var _ = Describe("StatefulStore caching", func() {
 		Expect(reread.Prefix).To(Equal("bt!"))
 	})
 
-	It("refreshes the cache on writes", func() {
+	It("invalidates the cache on writes", func() {
 		backend.guilds["g"] = DefaultGuild("g")
 
 		_, err := cached.Guild(ctx, "g")
@@ -430,7 +446,100 @@ var _ = Describe("StatefulStore caching", func() {
 		reread, err := cached.Guild(ctx, "g")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(reread.Prefix).To(Equal("zz!"))
-		Expect(backend.guildReads).To(Equal(1))
+		Expect(backend.guildReads).To(Equal(2))
+	})
+
+	It("invalidates cached entries even when writes return an error", func() {
+		backend.guilds["g"] = DefaultGuild("g")
+		backend.users["u"] = DefaultUser("u")
+		backend.putArtwork(&Artwork{ID: 5, URL: "https://x/5", Favorites: 1})
+
+		_, err := cached.Guild(ctx, "g")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = cached.User(ctx, "u")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = cached.Artwork(ctx, 5, "")
+		Expect(err).NotTo(HaveOccurred())
+
+		// Simulate writes that committed in Postgres before returning an error.
+		backend.guildWriteErr = errors.New("context canceled")
+		g := DefaultGuild("g")
+		g.Prefix = "err!"
+		_, err = cached.UpdateGuild(ctx, g)
+		Expect(err).To(HaveOccurred())
+
+		gotGuild, err := cached.Guild(ctx, "g")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gotGuild.Prefix).To(Equal("err!"))
+		Expect(backend.guildReads).To(Equal(2))
+
+		backend.userWriteErr = errors.New("context canceled")
+		u := DefaultUser("u")
+		u.Ignore = true
+		_, err = cached.UpdateUser(ctx, u)
+		Expect(err).To(HaveOccurred())
+
+		gotUser, err := cached.User(ctx, "u")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gotUser.Ignore).To(BeTrue())
+		Expect(backend.userReads).To(Equal(2))
+
+		backend.bookmarkWon = true
+		backend.bookmarkErr = errors.New("context canceled")
+		_, err = cached.AddBookmark(ctx, &Bookmark{UserID: "u", ArtworkID: 5})
+		Expect(err).To(HaveOccurred())
+
+		gotArt, err := cached.Artwork(ctx, 5, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gotArt.Favorites).To(Equal(2))
+		Expect(backend.artworkReads).To(Equal(2))
+
+		_, err = cached.DeleteBookmark(ctx, &Bookmark{UserID: "u", ArtworkID: 5})
+		Expect(err).To(HaveOccurred())
+
+		gotArt, err = cached.Artwork(ctx, 5, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gotArt.Favorites).To(Equal(1))
+		Expect(backend.artworkReads).To(Equal(3))
+	})
+
+	It("does not cache stale state when concurrent writes complete out of order", func() {
+		backend.guilds["g"] = DefaultGuild("g")
+
+		firstCommitted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		backend.onGuildWrite = func(g *Guild) {
+			if g.Prefix == "first!" {
+				close(firstCommitted)
+				<-releaseFirst
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer GinkgoRecover()
+
+			g1 := DefaultGuild("g")
+			g1.Prefix = "first!"
+			_, err := cached.UpdateGuild(ctx, g1)
+			Expect(err).NotTo(HaveOccurred())
+		}()
+
+		<-firstCommitted
+
+		g2 := DefaultGuild("g")
+		g2.Prefix = "second!"
+		_, err := cached.UpdateGuild(ctx, g2)
+		Expect(err).NotTo(HaveOccurred())
+
+		close(releaseFirst)
+		wg.Wait()
+
+		got, err := cached.Guild(ctx, "g")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Prefix).To(Equal("second!"))
 	})
 
 	It("does not cache lookup failures", func() {
@@ -566,7 +675,7 @@ var _ = Describe("StatefulStore caching", func() {
 
 		after, err := cached.User(ctx, "u1")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(backend.userReads).To(Equal(1))
+		Expect(backend.userReads).To(Equal(2))
 		Expect(after.Groups).To(HaveLen(2))
 
 		g2r, ok := after.FindGroupByName("g2r")
@@ -584,7 +693,7 @@ var _ = Describe("StatefulStore caching", func() {
 		reread, err := cached.User(ctx, "u1")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(reread.Ignore).To(BeTrue())
-		Expect(backend.userReads).To(Equal(1))
+		Expect(backend.userReads).To(Equal(3))
 	})
 
 	It("does not cache stale guild data when a write finishes during a read miss", func() {
@@ -688,7 +797,7 @@ var _ = Describe("StatefulStore artwork search", func() {
 
 		filter := ArtworkFilter{IDs: []int{1, 2, 3, 2}}
 
-		results, err := cached.SearchArtworks(ctx, filter, ArtworkSearchOptions{Sort: ByPopularity, Order: Descending})
+		results, err := cached.SearchArtworks(ctx, filter, ArtworkSearchOptions{Sort: ByPopularity, Order: Descending, Limit: 10})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(filter.IDs).To(Equal([]int{1, 2, 3, 2}))
 		Expect(backend.lastFilter.IDs).To(Equal([]int{2, 3}))
@@ -774,6 +883,28 @@ var _ = Describe("StatefulStore artwork search", func() {
 		_, err = cached.SearchArtworks(ctx, ArtworkFilter{IDs: []int{1}, Query: "a"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(backend.searches).To(Equal(3))
+	})
+
+	It("returns an empty slice when Limit is zero", func() {
+		results, err := cached.SearchArtworks(ctx, ArtworkFilter{IDs: []int{1, 2}}, ArtworkSearchOptions{Limit: 0})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(results).NotTo(BeNil())
+		Expect(results).To(BeEmpty())
+		Expect(backend.searches).To(Equal(0))
+	})
+
+	It("delegates negative Limit or Skip to the backend", func() {
+		_, err := cached.SearchArtworks(ctx, ArtworkFilter{IDs: []int{1}}, ArtworkSearchOptions{Limit: -1})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(backend.searches).To(Equal(1))
+		Expect(backend.lastOpts).To(HaveLen(1))
+		Expect(backend.lastOpts[0].Limit).To(Equal(int64(-1)))
+
+		_, err = cached.SearchArtworks(ctx, ArtworkFilter{IDs: []int{1}}, ArtworkSearchOptions{Limit: 10, Skip: -2})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(backend.searches).To(Equal(2))
+		Expect(backend.lastOpts).To(HaveLen(1))
+		Expect(backend.lastOpts[0].Skip).To(Equal(int64(-2)))
 	})
 
 	It("returns clones from SearchArtworks so callers cannot mutate cached entries", func() {

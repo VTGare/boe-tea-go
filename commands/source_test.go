@@ -389,4 +389,104 @@ var _ = Describe("Sauce message link authorization", func() {
 		Expect(gotURL).To(Equal(targetURL))
 		Expect(transport.requested("/members/42")).To(BeTrue())
 	})
+
+	It("disables prefix invocation on Find Sauce", func() {
+		b := &bot.Bot{Router: router}
+		var findSauce *gumi.Command
+		for _, cmd := range sourceGroup(b) {
+			if cmd.Name == "Find Sauce" {
+				findSauce = cmd
+				break
+			}
+		}
+
+		Expect(findSauce).NotTo(BeNil())
+		Expect(findSauce.DisablePrefix).To(BeTrue())
+
+		msg := gumitest.Message(client, guildA, publicChanID, userID, `bt!"Find Sauce" `+msgLink(guildA, privateChanID, targetMsgID))
+		router.HandleMessage(msg)
+
+		Expect(lastErr).NotTo(HaveOccurred())
+		Expect(transport.requested("/messages")).To(BeFalse())
+	})
+
+	It("rejects cross-channel, cross-guild, and DM-to-guild TargetMessage without calling GetMessages", func() {
+		b := &bot.Bot{Router: router}
+		handler := sauce(b)
+
+		guildAID := guildA
+		guildBID := guildB
+		member := &discord.Member{GuildID: guildA, User: discord.User{ID: userID}}
+
+		cases := []struct {
+			name string
+			ctx  *gumi.Context
+		}{
+			{
+				name: "cross-channel private channel",
+				ctx: &gumi.Context{
+					Client:  client,
+					Options: &gumi.Options{},
+					Message: &discord.Message{
+						ID:        100,
+						GuildID:   &guildAID,
+						ChannelID: publicChanID,
+						Author:    discord.User{ID: userID},
+						Member:    member,
+					},
+					TargetMessage: &discord.Message{
+						ID:        targetMsgID,
+						GuildID:   &guildAID,
+						ChannelID: privateChanID,
+					},
+				},
+			},
+			{
+				name: "cross-guild",
+				ctx: &gumi.Context{
+					Client:  client,
+					Options: &gumi.Options{},
+					Message: &discord.Message{
+						ID:        101,
+						GuildID:   &guildAID,
+						ChannelID: publicChanID,
+						Author:    discord.User{ID: userID},
+						Member:    member,
+					},
+					TargetMessage: &discord.Message{
+						ID:        targetMsgID,
+						GuildID:   &guildBID,
+						ChannelID: otherGuildChID,
+					},
+				},
+			},
+			{
+				name: "DM to guild",
+				ctx: &gumi.Context{
+					Client:  client,
+					Options: &gumi.Options{},
+					Message: &discord.Message{
+						ID:        102,
+						ChannelID: dmChanID,
+						Author:    discord.User{ID: userID},
+					},
+					TargetMessage: &discord.Message{
+						ID:        targetMsgID,
+						GuildID:   &guildAID,
+						ChannelID: publicChanID,
+					},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			transport.mu.Lock()
+			transport.paths = nil
+			transport.mu.Unlock()
+
+			err := handler(tc.ctx)
+			Expect(err).To(Equal(messages.SauceAccessDenied()), tc.name)
+			Expect(transport.requested("/messages")).To(BeFalse(), tc.name)
+		}
+	})
 })

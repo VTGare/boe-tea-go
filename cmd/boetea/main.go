@@ -35,14 +35,9 @@ import (
 	"github.com/disgoorg/disgo/sharding"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/getsentry/sentry-go"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 	"go.uber.org/zap/exp/zapslog"
 )
-
-type poolProvider interface {
-	Pool() *pgxpool.Pool
-}
 
 func initStore(ctx context.Context, cfg *config.Config) (store.Store, repost.Store, error) {
 	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -53,8 +48,7 @@ func initStore(ctx context.Context, cfg *config.Config) (store.Store, repost.Sto
 		return nil, nil, err
 	}
 
-	var backend store.Store
-	backend, err = postgres.New(connectCtx, dsn)
+	backend, err := postgres.New(connectCtx, dsn)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -65,15 +59,14 @@ func initStore(ctx context.Context, cfg *config.Config) (store.Store, repost.Sto
 	defer cancelInit()
 
 	if err := backend.Init(initCtx); err != nil {
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelClose()
+		_ = backend.Close(closeCtx)
+
 		return nil, nil, err
 	}
 
-	pg, ok := backend.(poolProvider)
-	if !ok {
-		return nil, nil, fmt.Errorf("postgres store does not expose a connection pool")
-	}
-
-	reposts := repost.NewPostgres(ctx, pg.Pool())
+	reposts := repost.NewPostgres(ctx, backend.Pool())
 	stateful := store.NewStatefulStore(backend)
 
 	return stateful, reposts, nil
@@ -119,15 +112,6 @@ func run() int {
 	log := zapLogger.Sugar()
 	slogger := slog.New(zapslog.NewHandler(zapLogger.Core()))
 
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
-	defer cancel()
-
-	st, reposts, err := initStore(ctx, cfg)
-	if err != nil {
-		log.Error(err)
-		return 1
-	}
-
 	ownerID, err := configID(cfg.Discord.AuthorID)
 	if err != nil {
 		log.Errorf("invalid discord.author_id: %v", err)
@@ -140,8 +124,23 @@ func run() int {
 		return 1
 	}
 
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
+	defer cancel()
+
+	st, reposts, err := initStore(ctx, cfg)
+	if err != nil {
+		log.Error(err)
+		return 1
+	}
+
 	client, err := newClient(cfg.Discord.Token, slogger)
 	if err != nil {
+		_ = reposts.Close()
+
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelClose()
+		_ = st.Close(closeCtx)
+
 		log.Error(err)
 		return 1
 	}

@@ -137,19 +137,7 @@ func (d *DiscordSender) AddReaction(channelID, messageID snowflake.ID, emoji str
 }
 
 func (d *DiscordSender) ChannelGuildID(channelID snowflake.ID) (snowflake.ID, error) {
-	if ch, ok := d.client.Caches.Channel(channelID); ok {
-		return ch.GuildID(), nil
-	}
-
-	baseCtx := d.baseCtx()
-
-	var channel discord.Channel
-	err := d.retry(func() error {
-		var err error
-		channel, err = d.client.Rest.GetChannel(channelID, rest.WithCtx(baseCtx))
-
-		return err
-	})
+	channel, err := d.fetchChannel(channelID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get channel: %w", err)
 	}
@@ -187,6 +175,207 @@ func (d *DiscordSender) HasChannelPerms(guildID, channelID snowflake.ID, permiss
 	}
 
 	return d.channelPerms(channelID, permissions)
+}
+
+func (d *DiscordSender) CanMemberPost(channelID, userID snowflake.ID) bool {
+	if d.client == nil || d.client.Caches == nil || channelID == 0 || userID == 0 {
+		return false
+	}
+
+	ch, err := d.fetchChannel(channelID)
+	if err != nil {
+		return false
+	}
+
+	targetCh, ok := ch.(discord.GuildChannel)
+	if !ok {
+		return false
+	}
+
+	permCh := targetCh
+	required := discord.PermissionViewChannel | discord.PermissionSendMessages
+
+	var privateThread *discord.GuildThread
+	if th, isThread := asGuildThread(targetCh); isThread {
+		if th == nil {
+			return false
+		}
+
+		parentID := th.ParentID()
+		if parentID == nil {
+			return false
+		}
+
+		parent, err := d.fetchChannel(*parentID)
+		if err != nil {
+			return false
+		}
+
+		parentGuildCh, ok := parent.(discord.GuildChannel)
+		if !ok || parentGuildCh.GuildID() != targetCh.GuildID() {
+			return false
+		}
+
+		permCh = parentGuildCh
+		required = discord.PermissionViewChannel | discord.PermissionSendMessagesInThreads
+		if th.Type() == discord.ChannelTypeGuildPrivateThread {
+			privateThread = th
+		}
+	}
+
+	member, ok := d.fetchMember(targetCh.GuildID(), userID)
+	if !ok {
+		return false
+	}
+
+	perms := d.client.Caches.MemberPermissionsInChannel(permCh, member)
+	if !perms.Has(required) {
+		return false
+	}
+
+	if privateThread != nil && !perms.Has(discord.PermissionManageThreads) {
+		return d.isThreadMember(privateThread.ID(), userID)
+	}
+
+	return true
+}
+
+func (d *DiscordSender) ChannelNSFW(channelID snowflake.ID) bool {
+	if d.client == nil || channelID == 0 {
+		return false
+	}
+
+	ch, err := d.fetchChannel(channelID)
+	if err != nil {
+		return false
+	}
+
+	if th, isThread := asGuildThread(ch); isThread {
+		if th == nil {
+			return false
+		}
+
+		parentID := th.ParentID()
+		if parentID == nil {
+			return false
+		}
+
+		parent, err := d.fetchChannel(*parentID)
+		if err != nil {
+			return false
+		}
+
+		ch = parent
+	}
+
+	switch c := ch.(type) {
+	case discord.GuildMessageChannel:
+		return c.NSFW()
+	case discord.GuildForumChannel:
+		return c.NSFW
+	case *discord.GuildForumChannel:
+		return c != nil && c.NSFW
+	case discord.GuildMediaChannel:
+		return c.NSFW
+	case *discord.GuildMediaChannel:
+		return c != nil && c.NSFW
+	default:
+		return false
+	}
+}
+
+func (d *DiscordSender) fetchChannel(channelID snowflake.ID) (discord.Channel, error) {
+	if d.client == nil {
+		return nil, errors.New("missing discord client")
+	}
+
+	if d.client.Caches != nil {
+		if ch, ok := d.client.Caches.Channel(channelID); ok {
+			return ch, nil
+		}
+	}
+
+	if d.client.Rest == nil {
+		return nil, errors.New("missing discord rest client")
+	}
+
+	baseCtx := d.baseCtx()
+
+	var channel discord.Channel
+	err := d.retry(func() error {
+		var err error
+		channel, err = d.client.Rest.GetChannel(channelID, rest.WithCtx(baseCtx))
+
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return channel, nil
+}
+
+func (d *DiscordSender) fetchMember(guildID, userID snowflake.ID) (discord.Member, bool) {
+	if d.client.Rest == nil {
+		return discord.Member{}, false
+	}
+
+	baseCtx := d.baseCtx()
+
+	var fetched *discord.Member
+	err := d.retry(func() error {
+		var err error
+		fetched, err = d.client.Rest.GetMember(guildID, userID, rest.WithCtx(baseCtx))
+
+		return err
+	})
+	if err != nil || fetched == nil {
+		return discord.Member{}, false
+	}
+
+	// Discord omits guild_id from GET /guilds/{id}/members/{user}.
+	member := *fetched
+	if member.GuildID == 0 {
+		member.GuildID = guildID
+	}
+
+	if member.User.ID == 0 {
+		member.User.ID = userID
+	}
+
+	return member, true
+}
+
+func (d *DiscordSender) isThreadMember(threadID, userID snowflake.ID) bool {
+	if d.client.Caches != nil {
+		if _, ok := d.client.Caches.ThreadMember(threadID, userID); ok {
+			return true
+		}
+	}
+
+	if d.client.Rest == nil {
+		return false
+	}
+
+	baseCtx := d.baseCtx()
+	err := d.retry(func() error {
+		_, err := d.client.Rest.GetThreadMember(threadID, userID, false, rest.WithCtx(baseCtx))
+
+		return err
+	})
+
+	return err == nil
+}
+
+func asGuildThread(ch discord.Channel) (*discord.GuildThread, bool) {
+	switch t := ch.(type) {
+	case discord.GuildThread:
+		return &t, true
+	case *discord.GuildThread:
+		return t, true
+	}
+
+	return nil, false
 }
 
 func (d *DiscordSender) Expire(message *discord.Message, after ...time.Duration) {

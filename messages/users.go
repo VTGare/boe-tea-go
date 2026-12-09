@@ -134,3 +134,15 @@ func ErrUserUnbookmarkFail(query any, err error) error {
 		err,
 	)
 }
+
+func ErrCrosspostAccessDenied(channelID string) error {
+	return newUserError(fmt.Sprintf(
+		"You don't have permission to view and post in <#%v>.", channelID,
+	))
+}
+
+func ErrCrosspostNSFWToSFW(parentID, childID string) error {
+	return newUserError(fmt.Sprintf(
+		"Cannot crosspost from NSFW channel <#%v> to SFW channel <#%v>.", parentID, childID,
+	))
+}

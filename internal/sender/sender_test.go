@@ -2,7 +2,9 @@ package sender
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -420,6 +422,192 @@ var _ = Describe("DiscordSender lookups", func() {
 	})
 })
 
+var _ = Describe("DiscordSender CanMemberPost and ChannelNSFW", func() {
+	const (
+		nsfwChanID      snowflake.ID = 3100
+		deniedChanID    snowflake.ID = 3101
+		uncachedChanID  snowflake.ID = 3102
+		uncachedNSFWID  snowflake.ID = 3103
+		missingChanID   snowflake.ID = 3104
+		pubThreadID     snowflake.ID = 3105
+		privThreadID    snowflake.ID = 3106
+		nsfwThreadID    snowflake.ID = 3107
+		sfwThreadID     snowflake.ID = 3108
+		noThreadSendCh  snowflake.ID = 3109
+		noThreadSendTh  snowflake.ID = 3110
+		threadModRoleID snowflake.ID = 5001
+		modUserID       snowflake.ID = 6001
+		threadMemberID  snowflake.ID = 6002
+	)
+
+	jsonResp := func(req *http.Request, status int, payload any) *http.Response {
+		raw, err := json.Marshal(payload)
+		Expect(err).NotTo(HaveOccurred())
+
+		return &http.Response{
+			StatusCode: status,
+			Status:     http.StatusText(status),
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(string(raw))),
+			Request:    req,
+		}
+	}
+
+	newAccessSender := func() (*DiscordSender, *bot.Client) {
+		c := newTestClient()
+
+		c.Caches.AddRole(discord.Role{
+			ID:      gt.GuildID,
+			GuildID: gt.GuildID,
+			Permissions: discord.PermissionViewChannel | discord.PermissionSendMessages |
+				discord.PermissionSendMessagesInThreads,
+		})
+		c.Caches.AddRole(discord.Role{
+			ID:          threadModRoleID,
+			GuildID:     gt.GuildID,
+			Permissions: discord.PermissionManageThreads,
+		})
+
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":       nsfwChanID.String(),
+			"guild_id": gt.GuildID.String(),
+			"type":     discord.ChannelTypeGuildText,
+			"nsfw":     true,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":                    deniedChanID.String(),
+			"guild_id":              gt.GuildID.String(),
+			"type":                  discord.ChannelTypeGuildText,
+			"permission_overwrites": []map[string]any{denyEveryone(discord.PermissionSendMessages)},
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":        pubThreadID.String(),
+			"guild_id":  gt.GuildID.String(),
+			"parent_id": gt.ChannelID.String(),
+			"type":      discord.ChannelTypeGuildPublicThread,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":        privThreadID.String(),
+			"guild_id":  gt.GuildID.String(),
+			"parent_id": gt.ChannelID.String(),
+			"type":      discord.ChannelTypeGuildPrivateThread,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":        nsfwThreadID.String(),
+			"guild_id":  gt.GuildID.String(),
+			"parent_id": nsfwChanID.String(),
+			"type":      discord.ChannelTypeGuildPublicThread,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":        sfwThreadID.String(),
+			"guild_id":  gt.GuildID.String(),
+			"parent_id": gt.ChannelID.String(),
+			"type":      discord.ChannelTypeGuildPublicThread,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":                    noThreadSendCh.String(),
+			"guild_id":              gt.GuildID.String(),
+			"type":                  discord.ChannelTypeGuildText,
+			"permission_overwrites": []map[string]any{denyEveryone(discord.PermissionSendMessagesInThreads)},
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":        noThreadSendTh.String(),
+			"guild_id":  gt.GuildID.String(),
+			"parent_id": noThreadSendCh.String(),
+			"type":      discord.ChannelTypeGuildPublicThread,
+		}))
+
+		c.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case fmt.Sprintf("/api/v10/guilds/%d/members/%d", gt.GuildID, testUserID):
+				return jsonResp(req, http.StatusOK, map[string]any{
+					"user":      map[string]any{"id": testUserID.String(), "username": "regular"},
+					"roles":     []string{},
+					"joined_at": gt.Timestamp,
+				}), nil
+			case fmt.Sprintf("/api/v10/guilds/%d/members/%d", gt.GuildID, modUserID):
+				return jsonResp(req, http.StatusOK, map[string]any{
+					"user":      map[string]any{"id": modUserID.String(), "username": "mod"},
+					"roles":     []string{threadModRoleID.String()},
+					"joined_at": gt.Timestamp,
+				}), nil
+			case fmt.Sprintf("/api/v10/guilds/%d/members/%d", gt.GuildID, threadMemberID):
+				return jsonResp(req, http.StatusOK, map[string]any{
+					"user":      map[string]any{"id": threadMemberID.String(), "username": "member"},
+					"roles":     []string{},
+					"joined_at": gt.Timestamp,
+				}), nil
+			case fmt.Sprintf("/api/v10/channels/%d", uncachedChanID):
+				return jsonResp(req, http.StatusOK, map[string]any{
+					"id":       uncachedChanID.String(),
+					"guild_id": gt.GuildID.String(),
+					"type":     discord.ChannelTypeGuildText,
+				}), nil
+			case fmt.Sprintf("/api/v10/channels/%d", uncachedNSFWID):
+				return jsonResp(req, http.StatusOK, map[string]any{
+					"id":       uncachedNSFWID.String(),
+					"guild_id": gt.GuildID.String(),
+					"type":     discord.ChannelTypeGuildText,
+					"nsfw":     true,
+				}), nil
+			case fmt.Sprintf("/api/v10/channels/%d/thread-members/%d", privThreadID, threadMemberID):
+				return jsonResp(req, http.StatusOK, map[string]any{
+					"id":             privThreadID.String(),
+					"user_id":        threadMemberID.String(),
+					"join_timestamp": gt.Timestamp,
+				}), nil
+			default:
+				return jsonResp(req, http.StatusNotFound, map[string]any{"code": 10003, "message": "Not Found"}), nil
+			}
+		})
+
+		d := NewDiscordSender(context.Background(), c, nil)
+		d.backoff = time.Millisecond
+
+		return d, c
+	}
+
+	It("allows posting in regular channels when member has view and send permissions", func() {
+		d, _ := newAccessSender()
+
+		Expect(d.CanMemberPost(gt.ChannelID, testUserID)).To(BeTrue())
+		Expect(d.CanMemberPost(deniedChanID, testUserID)).To(BeFalse())
+	})
+
+	It("resolves uncached channels via REST and denies unknown channels", func() {
+		d, _ := newAccessSender()
+
+		Expect(d.CanMemberPost(uncachedChanID, testUserID)).To(BeTrue())
+		Expect(d.CanMemberPost(missingChanID, testUserID)).To(BeFalse())
+	})
+
+	It("checks SendMessagesInThreads on the parent channel for threads", func() {
+		d, _ := newAccessSender()
+
+		Expect(d.CanMemberPost(pubThreadID, testUserID)).To(BeTrue())
+		Expect(d.CanMemberPost(noThreadSendTh, testUserID)).To(BeFalse())
+	})
+
+	It("enforces private thread membership unless member has ManageThreads", func() {
+		d, _ := newAccessSender()
+
+		Expect(d.CanMemberPost(privThreadID, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(privThreadID, threadMemberID)).To(BeTrue())
+		Expect(d.CanMemberPost(privThreadID, modUserID)).To(BeTrue())
+	})
+
+	It("detects NSFW channels and threads inheriting from NSFW parents", func() {
+		d, _ := newAccessSender()
+
+		Expect(d.ChannelNSFW(nsfwChanID)).To(BeTrue())
+		Expect(d.ChannelNSFW(gt.ChannelID)).To(BeFalse())
+		Expect(d.ChannelNSFW(nsfwThreadID)).To(BeTrue())
+		Expect(d.ChannelNSFW(sfwThreadID)).To(BeFalse())
+		Expect(d.ChannelNSFW(uncachedNSFWID)).To(BeTrue())
+		Expect(d.ChannelNSFW(missingChanID)).To(BeFalse())
+	})
+})
+
 // roundTrips sends each request to first until its queue is used up, then
 // to second.
 func roundTrips(first *discordAPI, second http.RoundTripper) http.RoundTripper {
@@ -530,5 +718,19 @@ var _ = Describe("FakeSender", func() {
 		_, err = fake.IsMember(1, testUserID)
 
 		Expect(err).To(MatchError(errTestBoom))
+	})
+
+	It("honors DeniedPost and NSFWChannels", func() {
+		fake.ChannelGuilds = map[snowflake.ID]snowflake.ID{2: 1}
+		fake.Members = map[MemberKey]bool{{GuildID: 1, UserID: testUserID}: true}
+
+		Expect(fake.CanMemberPost(2, testUserID)).To(BeTrue())
+
+		fake.DeniedPost = map[ChannelMemberKey]bool{{ChannelID: 2, UserID: testUserID}: true}
+		Expect(fake.CanMemberPost(2, testUserID)).To(BeFalse())
+
+		Expect(fake.ChannelNSFW(2)).To(BeFalse())
+		fake.NSFWChannels = map[snowflake.ID]bool{2: true}
+		Expect(fake.ChannelNSFW(2)).To(BeTrue())
 	})
 })

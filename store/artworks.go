@@ -42,13 +42,6 @@ const (
 	ByPopularity
 )
 
-func (s ArtworkSort) String() string {
-	return map[ArtworkSort]string{
-		ByTime:       "created_at",
-		ByPopularity: "favourites",
-	}[s]
-}
-
 type ArtworkSearchOptions struct {
 	Limit int64
 	Skip  int64
@@ -57,11 +50,11 @@ type ArtworkSearchOptions struct {
 }
 
 type ArtworkFilter struct {
-	IDs    []int  `query:"id"`
-	Title  string `query:"title"`
-	Author string `query:"author"`
-	Query  string `query:"query"`
-	URL    string `query:"url"`
+	IDs    []int
+	Title  string
+	Author string
+	Query  string
+	URL    string
 	Time   time.Duration
 }
 

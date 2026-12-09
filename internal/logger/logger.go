@@ -1,6 +1,10 @@
 package logger
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -17,7 +21,7 @@ func Sentry(dsn string) (zap.Option, error) {
 	}
 
 	return zap.WrapCore(func(core zapcore.Core) zapcore.Core {
-		return zapcore.NewTee(core, newSentryCore(sentry.CaptureEvent))
+		return zapcore.NewTee(core, newSentryCore(sentry.CaptureEvent, sentry.Flush))
 	}), nil
 }
 
@@ -36,15 +40,19 @@ func SentryLevel(zapLevel zapcore.Level) sentry.Level {
 
 type sentryCore struct {
 	capture func(*sentry.Event) *sentry.EventID
+	flush   func(time.Duration) bool
 	fields  []zapcore.Field
 }
 
-func newSentryCore(capture func(*sentry.Event) *sentry.EventID) *sentryCore {
-	return &sentryCore{capture: capture}
+func newSentryCore(capture func(*sentry.Event) *sentry.EventID, flush func(time.Duration) bool) *sentryCore {
+	return &sentryCore{
+		capture: capture,
+		flush:   flush,
+	}
 }
 
 func (*sentryCore) Enabled(lvl zapcore.Level) bool {
-	return lvl >= zapcore.WarnLevel
+	return lvl >= zapcore.ErrorLevel
 }
 
 func (c *sentryCore) With(fields []zapcore.Field) zapcore.Core {
@@ -54,6 +62,7 @@ func (c *sentryCore) With(fields []zapcore.Field) zapcore.Core {
 
 	return &sentryCore{
 		capture: c.capture,
+		flush:   c.flush,
 		fields:  clone,
 	}
 }
@@ -75,24 +84,43 @@ func (c *sentryCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
 	}
 
 	enc := zapcore.NewMapObjectEncoder()
+	var errs []error
+
 	for _, f := range c.fields {
 		f.AddTo(enc)
 		if err := extractError(f); err != nil {
-			appendException(event, err)
+			errs = append(errs, err)
 		}
 	}
 
 	for _, f := range fields {
 		f.AddTo(enc)
 		if err := extractError(f); err != nil {
-			appendException(event, err)
+			errs = append(errs, err)
 		}
+	}
+
+	if len(errs) == 1 {
+		event.SetException(errs[0], -1)
+	} else if len(errs) > 1 {
+		event.SetException(errors.Join(errs...), -1)
 	}
 
 	if entry.Stack != "" {
 		if _, exists := enc.Fields["stacktrace"]; !exists {
 			enc.Fields["stacktrace"] = entry.Stack
 		}
+	}
+
+	sanitizeFields(enc.Fields)
+
+	if panicVal, ok := enc.Fields["panic"]; ok {
+		cmd := ""
+		if v, hasCmd := enc.Fields["command"]; hasCmd {
+			cmd = fmt.Sprint(v)
+		}
+
+		event.Fingerprint = []string{"panic", cmd, fmt.Sprint(panicVal)}
 	}
 
 	if len(enc.Fields) > 0 {
@@ -102,11 +130,18 @@ func (c *sentryCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
 
 	c.capture(event)
 
+	if entry.Level >= zapcore.DPanicLevel && c.flush != nil {
+		c.flush(2 * time.Second)
+	}
+
 	return nil
 }
 
-func (*sentryCore) Sync() error {
-	sentry.Flush(2 * time.Second)
+func (c *sentryCore) Sync() error {
+	if c.flush != nil {
+		c.flush(2 * time.Second)
+	}
+
 	return nil
 }
 
@@ -115,17 +150,34 @@ func extractError(f zapcore.Field) error {
 		return nil
 	}
 
-	err, _ := f.Interface.(error)
+	err, ok := f.Interface.(error)
+	if !ok || isNilError(err) {
+		return nil
+	}
+
 	return err
 }
 
-func appendException(event *sentry.Event, err error) {
-	if len(event.Exception) == 0 {
-		event.SetException(err, -1)
-		return
+func isNilError(err error) bool {
+	if err == nil {
+		return true
 	}
 
-	tmp := sentry.NewEvent()
-	tmp.SetException(err, -1)
-	event.Exception = append(event.Exception, tmp.Exception...)
+	rv := reflect.ValueOf(err)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// sanitizeFields replaces values that encoding/json cannot marshal so
+// sentry-go does not drop the entire event.
+func sanitizeFields(fields map[string]any) {
+	for k, v := range fields {
+		if _, err := json.Marshal(v); err != nil {
+			fields[k] = fmt.Sprint(v)
+		}
+	}
 }

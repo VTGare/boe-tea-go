@@ -45,12 +45,13 @@ func sourceGroup(b *bot.Bot) []*gumi.Command {
 			Handler:  sauce(b),
 		},
 		{
-			Name:        "Find Sauce",
-			Category:    "Source",
-			Type:        gumi.MessageContext,
-			Description: "Find the source of images in a message",
-			Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
-			Handler:     sauce(b),
+			Name:          "Find Sauce",
+			Category:      "Source",
+			Type:          gumi.MessageContext,
+			Description:   "Find the source of images in a message",
+			Cooldown:      gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
+			DisablePrefix: true,
+			Handler:       sauce(b),
 		},
 		{
 			Name:          "Find Sauce (Private)",
@@ -76,6 +77,18 @@ func sauce(b *bot.Bot) gumi.Handler {
 		}
 
 		if ctx.TargetMessage != nil {
+			if ctx.TargetMessage.ChannelID != ctx.ChannelID() ||
+				(ctx.TargetMessage.GuildID != nil && *ctx.TargetMessage.GuildID != ctx.GuildID()) {
+				targetGuildID := ctx.GuildID()
+				if ctx.TargetMessage.GuildID != nil {
+					targetGuildID = *ctx.TargetMessage.GuildID
+				}
+
+				if err := authorizeMessageAccess(ctx, targetGuildID, ctx.TargetMessage.ChannelID); err != nil {
+					return err
+				}
+			}
+
 			url, err := findImage(ctx, ctx.TargetMessage, nil)
 			if err != nil {
 				return err
@@ -382,28 +395,9 @@ func authorizeMessageAccess(ctx *gumi.Context, linkGuildID, linkChannelID snowfl
 		return messages.SauceAccessDenied()
 	}
 
-	permCh := targetCh
-	var privateThread *discord.GuildThread
-	if th, ok := targetCh.(discord.GuildThread); ok {
-		parentID := th.ParentID()
-		if parentID == nil {
-			return messages.SauceAccessDenied()
-		}
-
-		parent, err := fetchChannel(ctx.Client, *parentID)
-		if err != nil {
-			return messages.SauceAccessDenied()
-		}
-
-		parentGuildCh, ok := parent.(discord.GuildChannel)
-		if !ok || parentGuildCh.GuildID() != linkGuildID {
-			return messages.SauceAccessDenied()
-		}
-
-		permCh = parentGuildCh
-		if th.Type() == discord.ChannelTypeGuildPrivateThread {
-			privateThread = &th
-		}
+	permCh, privateThread, err := resolvePermChannel(ctx.Client, targetCh)
+	if err != nil {
+		return messages.SauceAccessDenied()
 	}
 
 	member, err := resolveMember(ctx, linkGuildID)
@@ -423,6 +417,39 @@ func authorizeMessageAccess(ctx *gumi.Context, linkGuildID, linkChannelID snowfl
 	}
 
 	return nil
+}
+
+func resolvePermChannel(c *disgobot.Client, targetCh discord.GuildChannel) (discord.GuildChannel, *discord.GuildThread, error) {
+	th, isThread := asGuildThread(targetCh)
+	if !isThread {
+		return targetCh, nil, nil
+	}
+
+	if th == nil {
+		return nil, nil, errors.New("nil thread channel")
+	}
+
+	parentID := th.ParentID()
+	if parentID == nil {
+		return nil, nil, errors.New("thread missing parent")
+	}
+
+	parent, err := fetchChannel(c, *parentID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	parentGuildCh, ok := parent.(discord.GuildChannel)
+	if !ok || parentGuildCh.GuildID() != targetCh.GuildID() {
+		return nil, nil, errors.New("invalid thread parent")
+	}
+
+	var privateThread *discord.GuildThread
+	if th.Type() == discord.ChannelTypeGuildPrivateThread {
+		privateThread = th
+	}
+
+	return parentGuildCh, privateThread, nil
 }
 
 func resolveMember(ctx *gumi.Context, guildID snowflake.ID) (discord.Member, error) {

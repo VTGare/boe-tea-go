@@ -17,6 +17,10 @@ func (cmd *IncorrectCmd) Error() string {
 	return fmt.Sprintf("Command `%v` was used incorrectly", cmd.Name)
 }
 
+func (cmd *IncorrectCmd) UserMessage() string {
+	return cmd.Error()
+}
+
 func ErrIncorrectCmd(cmd *gumi.Command) error {
 	return &IncorrectCmd{
 		Name:        cmd.QualifiedName(),
@@ -35,6 +39,10 @@ type UserErr struct {
 }
 
 func (ue *UserErr) Error() string {
+	return ue.msg
+}
+
+func (ue *UserErr) UserMessage() string {
 	return ue.msg
 }
 

@@ -102,11 +102,7 @@ func channelByID(c *disgobot.Client, id string) (discord.Channel, error) {
 		return nil, err
 	}
 
-	if ch, ok := c.Caches.Channel(channelID); ok {
-		return ch, nil
-	}
-
-	return c.Rest.GetChannel(channelID)
+	return fetchChannel(c, channelID)
 }
 
 // pickedChannels looks up IDs among the guild's channels. Unknown IDs

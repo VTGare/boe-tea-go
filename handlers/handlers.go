@@ -760,7 +760,7 @@ func OnError(b *bot.Bot) gumi.ErrorHandler {
 
 		switch {
 		case errors.As(err, &panicErr):
-			fields := []any{"panic", panicErr.Value, "stacktrace", string(panicErr.Stack)}
+			fields := []any{"error", panicErr, "panic", panicErr.Value, "stacktrace", string(panicErr.Stack)}
 			if ctx.Command != nil {
 				fields = append(fields, "command", ctx.Command.QualifiedName())
 			}

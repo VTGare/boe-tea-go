@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const defaultMaxEntries = 1024
+const (
+	defaultMaxEntries = 1024
+	maxExpiredScan    = 16
+)
 
 type ttlEntry[K comparable, V any] struct {
 	key       K
@@ -76,7 +79,7 @@ func (c *TTL[K, V]) Set(key K, val V) {
 		return
 	}
 
-	if len(c.items) >= c.maxEntries {
+	if len(c.items) >= c.maxEntries && c.ttl > 0 {
 		c.evictExpiredLocked()
 	}
 
@@ -117,8 +120,12 @@ func (c *TTL[K, V]) Len() int {
 }
 
 func (c *TTL[K, V]) evictExpiredLocked() {
+	if c.ttl <= 0 {
+		return
+	}
+
 	now := c.now()
-	for elem := c.order.Back(); elem != nil; {
+	for elem, scanned := c.order.Back(), 0; elem != nil && scanned < maxExpiredScan; scanned++ {
 		prev := elem.Prev()
 		entry := elem.Value.(*ttlEntry[K, V])
 		if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {

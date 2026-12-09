@@ -52,7 +52,7 @@ var _ = AfterSuite(func() {
 })
 
 var _ = BeforeEach(func() {
-	ps, ok := testStore.(*postgresStore)
+	ps, ok := testStore.(*Store)
 	Expect(ok).To(BeTrue())
 
 	_, err := ps.pool.Exec(context.Background(),
@@ -202,6 +202,29 @@ var _ = Describe("Users and crossposts", func() {
 		_, err = testStore.DeleteCrosspostGroup(ctx, "u-it", "g2")
 		Expect(err).NotTo(HaveOccurred())
 	})
+
+	It("returns fresh groups from UpdateUser even when caller omits them", func() {
+		_, err := testStore.User(ctx, "u-groups")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.CreateCrosspostGroup(ctx, "u-groups", &store.Group{
+			Name:     "main",
+			Parent:   "p1",
+			Children: []string{"c1"},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		stale := store.DefaultUser("u-groups")
+		stale.DM = false
+		stale.Groups = nil
+
+		updated, err := testStore.UpdateUser(ctx, stale)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(updated.DM).To(BeFalse())
+		Expect(updated.Groups).To(HaveLen(1))
+		Expect(updated.Groups[0].Name).To(Equal("main"))
+		Expect(updated.Groups[0].Children).To(Equal([]string{"c1"}))
+	})
 })
 
 var _ = Describe("Artworks", func() {
@@ -284,6 +307,47 @@ var _ = Describe("Artworks", func() {
 			Expect(errs[i]).NotTo(HaveOccurred())
 			Expect(ids[i]).To(Equal(ids[0]))
 		}
+	})
+
+	It("backfills an empty source_key on URL conflict without colliding with another row", func() {
+		legacy, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title:  "Legacy",
+			Author: "Artist",
+			URL:    "https://example.com/backfill/1",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(legacy.SourceKey).To(BeEmpty())
+
+		backfilled, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title:     "Legacy",
+			Author:    "Artist",
+			URL:       legacy.URL,
+			SourceKey: "twitter:backfill1",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(backfilled.ID).To(Equal(legacy.ID))
+		Expect(backfilled.SourceKey).To(Equal("twitter:backfill1"))
+
+		byKey, err := testStore.ArtworkByKey(ctx, "twitter:backfill1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(byKey.ID).To(Equal(legacy.ID))
+
+		// Conflicting source_key owned by another row is skipped instead of failing.
+		other, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title:  "Other",
+			Author: "Artist",
+			URL:    "https://example.com/backfill/2",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		res, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title:     "Other",
+			Author:    "Artist",
+			URL:       other.URL,
+			SourceKey: "twitter:backfill1",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.ID).To(Equal(legacy.ID))
 	})
 
 	It("pages through tied popularity without overlap or gaps", func() {
@@ -462,7 +526,7 @@ var _ = Describe("Migrations", func() {
 	var pool *pgxpool.Pool
 
 	BeforeEach(func() {
-		admin := testStore.(*postgresStore).pool
+		admin := testStore.(*Store).pool
 		_, err := admin.Exec(ctx, `DROP SCHEMA IF EXISTS mig_test CASCADE; CREATE SCHEMA mig_test`)
 		Expect(err).NotTo(HaveOccurred())
 

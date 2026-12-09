@@ -168,19 +168,19 @@ func getOrFill[K comparable, E any](st *cacheStripe, c *cache.TTL[K, *E], key K,
 	return v, nil
 }
 
-func writeThrough[K comparable, E any](st *cacheStripe, c *cache.TTL[K, *E], key K, clone func(*E) *E, write func() (*E, error)) (*E, error) {
+// writeThrough always invalidates instead of populating the cache, so
+// concurrent writes cannot install stale values out of order and writes that
+// fail after committing cannot leave stale data cached.
+func writeThrough[K comparable, E any](st *cacheStripe, c *cache.TTL[K, *E], key K, write func() (*E, error)) (*E, error) {
 	v, err := write()
+
+	bumpAndApply(st, func() {
+		c.Delete(key)
+	})
+
 	if err != nil {
 		return nil, err
 	}
-
-	bumpAndApply(st, func() {
-		if v != nil {
-			c.Set(key, clone(v))
-		} else {
-			c.Delete(key)
-		}
-	})
 
 	return v, nil
 }
@@ -192,7 +192,7 @@ func (s *StatefulStore) Guild(ctx context.Context, guildID string) (*Guild, erro
 }
 
 func (s *StatefulStore) CreateGuild(ctx context.Context, guildID string) (*Guild, error) {
-	return writeThrough(s.stripe('g', guildID), s.guilds, guildID, cloneGuild, func() (*Guild, error) {
+	return writeThrough(s.stripe('g', guildID), s.guilds, guildID, func() (*Guild, error) {
 		return s.Store.CreateGuild(ctx, guildID)
 	})
 }
@@ -202,19 +202,19 @@ func (s *StatefulStore) UpdateGuild(ctx context.Context, guild *Guild) (*Guild, 
 		return s.Store.UpdateGuild(ctx, guild)
 	}
 
-	return writeThrough(s.stripe('g', guild.ID), s.guilds, guild.ID, cloneGuild, func() (*Guild, error) {
+	return writeThrough(s.stripe('g', guild.ID), s.guilds, guild.ID, func() (*Guild, error) {
 		return s.Store.UpdateGuild(ctx, guild)
 	})
 }
 
 func (s *StatefulStore) AddArtChannels(ctx context.Context, guildID string, channels []string) (*Guild, error) {
-	return writeThrough(s.stripe('g', guildID), s.guilds, guildID, cloneGuild, func() (*Guild, error) {
+	return writeThrough(s.stripe('g', guildID), s.guilds, guildID, func() (*Guild, error) {
 		return s.Store.AddArtChannels(ctx, guildID, channels)
 	})
 }
 
 func (s *StatefulStore) DeleteArtChannels(ctx context.Context, guildID string, channels []string) (*Guild, error) {
-	return writeThrough(s.stripe('g', guildID), s.guilds, guildID, cloneGuild, func() (*Guild, error) {
+	return writeThrough(s.stripe('g', guildID), s.guilds, guildID, func() (*Guild, error) {
 		return s.Store.DeleteArtChannels(ctx, guildID, channels)
 	})
 }
@@ -226,7 +226,7 @@ func (s *StatefulStore) User(ctx context.Context, userID string) (*User, error) 
 }
 
 func (s *StatefulStore) CreateUser(ctx context.Context, userID string) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.CreateUser(ctx, userID)
 	})
 }
@@ -236,49 +236,49 @@ func (s *StatefulStore) UpdateUser(ctx context.Context, user *User) (*User, erro
 		return s.Store.UpdateUser(ctx, user)
 	}
 
-	return writeThrough(s.stripe('u', user.ID), s.users, user.ID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', user.ID), s.users, user.ID, func() (*User, error) {
 		return s.Store.UpdateUser(ctx, user)
 	})
 }
 
 func (s *StatefulStore) CreateCrosspostGroup(ctx context.Context, userID string, group *Group) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.CreateCrosspostGroup(ctx, userID, group)
 	})
 }
 
 func (s *StatefulStore) CreateCrosspostPair(ctx context.Context, userID string, pair *Group) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.CreateCrosspostPair(ctx, userID, pair)
 	})
 }
 
 func (s *StatefulStore) DeleteCrosspostGroup(ctx context.Context, userID, group string) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.DeleteCrosspostGroup(ctx, userID, group)
 	})
 }
 
 func (s *StatefulStore) EditCrosspostParent(ctx context.Context, userID, group, parent string) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.EditCrosspostParent(ctx, userID, group, parent)
 	})
 }
 
 func (s *StatefulStore) RenameCrosspostGroup(ctx context.Context, userID, name, newName string) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.RenameCrosspostGroup(ctx, userID, name, newName)
 	})
 }
 
 func (s *StatefulStore) AddCrosspostChannel(ctx context.Context, userID, group, child string) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.AddCrosspostChannel(ctx, userID, group, child)
 	})
 }
 
 func (s *StatefulStore) DeleteCrosspostChannel(ctx context.Context, userID, group, child string) (*User, error) {
-	return writeThrough(s.stripe('u', userID), s.users, userID, cloneUser, func() (*User, error) {
+	return writeThrough(s.stripe('u', userID), s.users, userID, func() (*User, error) {
 		return s.Store.DeleteCrosspostChannel(ctx, userID, group, child)
 	})
 }
@@ -375,10 +375,14 @@ func (s *StatefulStore) CreateArtwork(ctx context.Context, a *Artwork) (*Artwork
 func (s *StatefulStore) AddBookmark(ctx context.Context, fav *Bookmark) (bool, error) {
 	won, err := s.Store.AddBookmark(ctx, fav)
 	if err != nil {
+		if fav != nil && fav.ArtworkID > 0 {
+			s.invalidateArtwork(fav.ArtworkID)
+		}
+
 		return won, err
 	}
 
-	if won && fav != nil {
+	if won && fav != nil && fav.ArtworkID > 0 {
 		s.invalidateArtwork(fav.ArtworkID)
 	}
 
@@ -388,10 +392,14 @@ func (s *StatefulStore) AddBookmark(ctx context.Context, fav *Bookmark) (bool, e
 func (s *StatefulStore) DeleteBookmark(ctx context.Context, fav *Bookmark) (bool, error) {
 	deleted, err := s.Store.DeleteBookmark(ctx, fav)
 	if err != nil {
+		if fav != nil && fav.ArtworkID > 0 {
+			s.invalidateArtwork(fav.ArtworkID)
+		}
+
 		return deleted, err
 	}
 
-	if deleted && fav != nil {
+	if deleted && fav != nil && fav.ArtworkID > 0 {
 		s.invalidateArtwork(fav.ArtworkID)
 	}
 
@@ -450,6 +458,14 @@ func (s *StatefulStore) SearchArtworks(ctx context.Context, filter ArtworkFilter
 	opt := DefaultSearchOptions()
 	if len(opts) != 0 {
 		opt = opts[0]
+	}
+
+	if opt.Limit < 0 || opt.Skip < 0 {
+		return s.Store.SearchArtworks(ctx, filter, opts...)
+	}
+
+	if opt.Limit == 0 {
+		return make([]*Artwork, 0), nil
 	}
 
 	var (

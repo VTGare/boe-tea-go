@@ -620,7 +620,7 @@ type crossSlot struct {
 	err   error
 }
 
-func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID, groupName string, channelID snowflake.ID) crossSlot {
+func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID, groupName string, channelID snowflake.ID, sourceNSFW bool) crossSlot {
 	log := r.log.With(
 		"user_id", userID,
 		"group", groupName,
@@ -647,6 +647,18 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 		if _, err := r.deps.Users.DeleteCrosspostChannel(ctx, userID.String(), groupName, channelID.String()); err != nil {
 			log.With("error", err).Error("failed to remove a channel from user's group")
 		}
+
+		return crossSlot{}
+	}
+
+	if !r.deps.Sender.CanMemberPost(channelID, userID) {
+		log.Debug("skipping crosspost, member cannot post in target channel")
+
+		return crossSlot{}
+	}
+
+	if sourceNSFW && !r.deps.Sender.ChannelNSFW(channelID) {
+		log.Debug("skipping crosspost from NSFW channel to SFW channel")
 
 		return crossSlot{}
 	}

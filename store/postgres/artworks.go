@@ -14,6 +14,8 @@ import (
 
 const artworkColumns = `id, title, author, url, COALESCE(source_key, ''), images, favourites, created_at, updated_at`
 
+var errNilArtwork = errors.New("artwork is nil")
+
 type artworkStore struct {
 	pool *pgxpool.Pool
 }
@@ -62,6 +64,10 @@ func (a *artworkStore) ArtworkByKey(ctx context.Context, key string) (*store.Art
 }
 
 func (a *artworkStore) CreateArtwork(ctx context.Context, artwork *store.Artwork) (*store.Artwork, error) {
+	if artwork == nil {
+		return nil, errNilArtwork
+	}
+
 	now := time.Now().UTC()
 
 	images := artwork.Images
@@ -97,7 +103,25 @@ func (a *artworkStore) CreateArtwork(ctx context.Context, artwork *store.Artwork
 		}
 	}
 
-	return a.Artwork(ctx, 0, artwork.URL)
+	existing, err := a.Artwork(ctx, 0, artwork.URL)
+	if err != nil {
+		return nil, err
+	}
+
+	if existing.SourceKey == "" && artwork.SourceKey != "" {
+		tag, err := a.pool.Exec(ctx, `UPDATE artworks SET source_key = $1 WHERE id = $2 AND source_key IS NULL`,
+			artwork.SourceKey, existing.ID,
+		)
+		if err != nil && !isUniqueViolation(err) {
+			return nil, err
+		}
+
+		if err == nil && tag.RowsAffected() > 0 {
+			existing.SourceKey = artwork.SourceKey
+		}
+	}
+
+	return existing, nil
 }
 
 func (a *artworkStore) SearchArtworks(ctx context.Context, filter store.ArtworkFilter, opts ...store.ArtworkSearchOptions) ([]*store.Artwork, error) {

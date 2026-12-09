@@ -35,6 +35,12 @@ type MemberKey struct {
 	UserID  snowflake.ID
 }
 
+// ChannelMemberKey identifies one user's access to a channel.
+type ChannelMemberKey struct {
+	ChannelID snowflake.ID
+	UserID    snowflake.ID
+}
+
 // FakeSender is a Sender for tests. It records every call and answers
 // lookups from its fields. Create it with NewFake so permission checks
 // pass by default.
@@ -58,6 +64,12 @@ type FakeSender struct {
 	// Members answers IsMember lookups. Absent keys report non-members.
 	Members   map[MemberKey]bool
 	MemberErr error
+
+	// DeniedPost blocks CanMemberPost for specific (channel, user) pairs.
+	DeniedPost map[ChannelMemberKey]bool
+
+	// NSFWChannels marks channels as NSFW for ChannelNSFW lookups.
+	NSFWChannels map[snowflake.ID]bool
 
 	SendErr   error
 	DeleteErr error
@@ -173,6 +185,39 @@ func (f *FakeSender) IsMember(guildID, userID snowflake.ID) (bool, error) {
 	}
 
 	return f.Members[MemberKey{GuildID: guildID, UserID: userID}], nil
+}
+
+func (f *FakeSender) CanMemberPost(channelID, userID snowflake.ID) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.DeniedPost[ChannelMemberKey{ChannelID: channelID, UserID: userID}] {
+		return false
+	}
+
+	if f.ChannelErr != nil || f.MemberErr != nil {
+		return false
+	}
+
+	if f.ChannelGuilds != nil {
+		guildID, ok := f.ChannelGuilds[channelID]
+		if !ok {
+			return false
+		}
+
+		if f.Members != nil {
+			return f.Members[MemberKey{GuildID: guildID, UserID: userID}]
+		}
+	}
+
+	return true
+}
+
+func (f *FakeSender) ChannelNSFW(channelID snowflake.ID) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.NSFWChannels[channelID]
 }
 
 func (f *FakeSender) Expire(message *discord.Message, _ ...time.Duration) {

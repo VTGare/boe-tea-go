@@ -13,11 +13,13 @@ import (
 	"github.com/VTGare/boe-tea-go/internal/arrays"
 	"github.com/VTGare/boe-tea-go/internal/dgoutils"
 	"github.com/VTGare/boe-tea-go/internal/embeds"
+	"github.com/VTGare/boe-tea-go/internal/sender"
 	"github.com/VTGare/boe-tea-go/internal/widget"
 	"github.com/VTGare/boe-tea-go/messages"
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/VTGare/gumi/v2"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/snowflake/v2"
 )
 
 // userGroup registers user group commands.
@@ -311,8 +313,13 @@ func newGroup(b *bot.Bot) gumi.Handler {
 
 		name := ctx.Options.String("name")
 		parent := ctx.Options.ID("parent").String()
-		if _, err := channelByID(ctx.Client, parent); err != nil {
+		parentCh, err := channelByID(ctx.Client, parent)
+		if err != nil {
 			return messages.ErrChannelNotFound(err, parent)
+		}
+
+		if err := authorizeCrosspostChannel(ctx, b, parentCh); err != nil {
+			return err
 		}
 
 		if _, ok := user.FindGroupByName(name); ok {
@@ -362,7 +369,8 @@ func newPair(b *bot.Bot) gumi.Handler {
 			return messages.ErrGroupAlreadyExists(name)
 		}
 
-		for _, child := range children {
+		nsfw := make([]bool, len(children))
+		for i, child := range children {
 			ch, err := channelByID(ctx.Client, child)
 			if err != nil {
 				return messages.ErrChannelNotFound(err, child)
@@ -372,9 +380,23 @@ func newPair(b *bot.Bot) gumi.Handler {
 				return messages.ErrIncorrectCmd(ctx.Command)
 			}
 
+			if err := authorizeCrosspostChannel(ctx, b, ch); err != nil {
+				return err
+			}
+
 			if _, ok := user.FindGroup(child); ok {
 				return messages.ErrNewPair(name, children)
 			}
+
+			nsfw[i] = isNSFWChannel(ctx, ch)
+		}
+
+		if nsfw[0] && !nsfw[1] {
+			return messages.ErrCrosspostNSFWToSFW(children[0], children[1])
+		}
+
+		if nsfw[1] && !nsfw[0] {
+			return messages.ErrCrosspostNSFWToSFW(children[1], children[0])
 		}
 
 		slices.Sort(children)
@@ -436,11 +458,16 @@ func push(b *bot.Bot) gumi.Handler {
 			return messages.ErrUserPairFail(name)
 		}
 
+		parentNSFW := false
+		if parentCh, err := channelByID(ctx.Client, group.Parent); err == nil {
+			parentNSFW = isNSFWChannel(ctx, parentCh)
+		}
+
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 15*time.Second)
 		defer cancel()
 
 		targets := strings.Fields(ctx.Options.String("channels"))
-		inserted := make([]string, 0, len(targets))
+		toAdd := make([]string, 0, len(targets))
 		for _, arg := range targets {
 			channelID := dgoutils.TrimmerRaw(arg)
 			ch, err := channelByID(ctx.Client, channelID)
@@ -453,6 +480,14 @@ func push(b *bot.Bot) gumi.Handler {
 				continue
 			}
 
+			if err := authorizeCrosspostChannel(ctx, b, ch); err != nil {
+				return err
+			}
+
+			if parentNSFW && !isNSFWChannel(ctx, ch) {
+				return messages.ErrCrosspostNSFWToSFW(group.Parent, channelID)
+			}
+
 			if group.Parent == channelID {
 				continue
 			}
@@ -461,10 +496,15 @@ func push(b *bot.Bot) gumi.Handler {
 				continue
 			}
 
-			if slices.Contains(group.Children, channelID) {
+			if slices.Contains(group.Children, channelID) || slices.Contains(toAdd, channelID) {
 				continue
 			}
 
+			toAdd = append(toAdd, channelID)
+		}
+
+		inserted := make([]string, 0, len(toAdd))
+		for _, channelID := range toAdd {
 			_, err = b.Store.AddCrosspostChannel(
 				reqCtx,
 				user.ID,
@@ -554,8 +594,13 @@ func editParent(b *bot.Bot) gumi.Handler {
 		}
 
 		dest := ctx.Options.ID("parent").String()
-		if _, err := channelByID(ctx.Client, dest); err != nil {
+		destCh, err := channelByID(ctx.Client, dest)
+		if err != nil {
 			return messages.ErrChannelNotFound(err, dest)
+		}
+
+		if err := authorizeCrosspostChannel(ctx, b, destCh); err != nil {
+			return err
 		}
 
 		if group.IsPair {
@@ -568,6 +613,15 @@ func editParent(b *bot.Bot) gumi.Handler {
 
 		if slices.Contains(group.Children, dest) {
 			return messages.ErrUserEditParentFail(group.Parent, dest)
+		}
+
+		if isNSFWChannel(ctx, destCh) {
+			for _, childID := range group.Children {
+				childCh, err := channelByID(ctx.Client, childID)
+				if err != nil || !isNSFWChannel(ctx, childCh) {
+					return messages.ErrCrosspostNSFWToSFW(dest, childID)
+				}
+			}
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 15*time.Second)
@@ -636,16 +690,43 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 		}
 
 		parent := ctx.Options.ID("parent").String()
+		parentCh, err := channelByID(ctx.Client, parent)
+		if err != nil {
+			return messages.ErrChannelNotFound(err, parent)
+		}
+
+		if err := authorizeCrosspostChannel(ctx, b, parentCh); err != nil {
+			return err
+		}
+
 		if _, ok := user.FindGroup(parent); ok {
 			return messages.ErrUserChannelAlreadyParent(parent)
 		}
 
+		children := arrays.Filter(group.Children, func(s string) bool {
+			return s != parent
+		})
+
+		parentNSFW := isNSFWChannel(ctx, parentCh)
+		for _, childID := range children {
+			childCh, err := channelByID(ctx.Client, childID)
+			if err != nil {
+				return messages.ErrChannelNotFound(err, childID)
+			}
+
+			if err := authorizeCrosspostChannel(ctx, b, childCh); err != nil {
+				return err
+			}
+
+			if parentNSFW && !isNSFWChannel(ctx, childCh) {
+				return messages.ErrCrosspostNSFWToSFW(parent, childID)
+			}
+		}
+
 		newGroup := &store.Group{
-			Name:   dest,
-			Parent: parent,
-			Children: arrays.Filter(group.Children, func(s string) bool {
-				return s != parent
-			}),
+			Name:     dest,
+			Parent:   parent,
+			Children: children,
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 5*time.Second)
@@ -903,6 +984,10 @@ func unfav(b *bot.Bot) gumi.Handler {
 			url = query
 		}
 
+		if url == "" && id <= 0 {
+			return messages.ErrArtworkNotFound(query)
+		}
+
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 15*time.Second)
 		defer cancel()
 
@@ -990,6 +1075,30 @@ func artworkToEmbed(artwork *store.Artwork, image string, ind, length int) disco
 		Timestamp(artwork.CreatedAt)
 
 	return eb.Finalize()
+}
+
+func authorizeCrosspostChannel(ctx *gumi.Context, b *bot.Bot, ch discord.Channel) error {
+	if ch == nil {
+		return messages.ErrCrosspostAccessDenied("")
+	}
+
+	if !canMemberPost(ctx, b, ch.ID()) {
+		return messages.ErrCrosspostAccessDenied(ch.ID().String())
+	}
+
+	return nil
+}
+
+func canMemberPost(ctx *gumi.Context, b *bot.Bot, channelID snowflake.ID) bool {
+	if b != nil && b.Sender != nil {
+		return b.Sender.CanMemberPost(channelID, ctx.AuthorID())
+	}
+
+	if ctx == nil || ctx.Client == nil {
+		return false
+	}
+
+	return sender.NewDiscordSender(ctx.Context(), ctx.Client, nil).CanMemberPost(channelID, ctx.AuthorID())
 }
 
 func initUser(b *bot.Bot, ctx *gumi.Context) (*store.User, error) {

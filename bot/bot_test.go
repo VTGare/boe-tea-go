@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/VTGare/boe-tea-go/internal/widget"
@@ -119,6 +120,32 @@ var _ = Describe("Bot lifecycle", func() {
 		Expect(b.Context).To(Equal(ctx))
 		Expect(b.Stats).NotTo(BeNil())
 		Expect(b.StartTime).NotTo(BeZero())
+		Expect(order).To(Equal([]string{"client", "reposts", "store"}))
+	})
+
+	It("shuts down resources when opening the gateway fails", func() {
+		var order []string
+		openErr := errors.New("dial failed")
+
+		client, _ := gt.NewClient()
+		client.EventManager = disgobot.NewEventManager(client)
+		client.Gateway = &recordingGateway{
+			openErr: openErr,
+			onClose: func() { order = append(order, "client") },
+		}
+
+		b := &Bot{
+			Log:              zap.NewNop().Sugar(),
+			Router:           gumi.New(gumi.Config{}),
+			Client:           client,
+			Reposts:          &recordingReposts{onClose: func() { order = append(order, "reposts") }},
+			Store:            &recordingStore{onClose: func() { order = append(order, "store") }},
+			WidgetDispatcher: widget.NewDispatcher(),
+		}
+
+		err := b.Start(context.Background())
+
+		Expect(err).To(MatchError(openErr))
 		Expect(order).To(Equal([]string{"client", "reposts", "store"}))
 	})
 })

@@ -106,6 +106,74 @@ var _ = Describe("TTL", func() {
 		Expect(ok).To(BeTrue())
 		Expect(got).To(Equal(2))
 	})
+
+	It("never expires entries or runs expiration scans when ttl is zero", func() {
+		noTTL := NewTTL[string, int](0, 3)
+		noTTL.now = func() time.Time {
+			Fail("now should not be called when ttl <= 0")
+			return time.Time{}
+		}
+
+		noTTL.Set("a", 1)
+		noTTL.Set("b", 2)
+		noTTL.Set("c", 3)
+
+		for key, want := range map[string]int{"a": 1, "b": 2, "c": 3} {
+			got, ok := noTTL.Get(key)
+			Expect(ok).To(BeTrue())
+			Expect(got).To(Equal(want))
+		}
+
+		// Touch "a" and "b" so "c" is LRU; inserting "d" should evict only "c".
+		noTTL.Get("a")
+		noTTL.Get("b")
+		noTTL.Set("d", 4)
+
+		Expect(noTTL.Len()).To(Equal(3))
+		_, ok := noTTL.Get("c")
+		Expect(ok).To(BeFalse())
+
+		for key, want := range map[string]int{"a": 1, "b": 2, "d": 4} {
+			got, ok := noTTL.Get(key)
+			Expect(ok).To(BeTrue())
+			Expect(got).To(Equal(want))
+		}
+	})
+
+	It("caps expired scans at capacity instead of walking the whole cache", func() {
+		capSize := maxExpiredScan + 2
+		bounded := NewTTL[int, int](10*time.Second, capSize)
+		bounded.now = func() time.Time { return now }
+
+		// Insert key 0 early, then fill the rest with later-expiring entries.
+		bounded.Set(0, 0)
+		now = now.Add(5 * time.Second)
+		for i := 1; i < capSize; i++ {
+			bounded.Set(i, i)
+		}
+
+		// Move key 0 to the front so maxExpiredScan+1 live entries sit behind it.
+		_, ok := bounded.Get(0)
+		Expect(ok).To(BeTrue())
+
+		// Key 0 is now expired at the front, beyond the tail probe window.
+		now = now.Add(6 * time.Second)
+		bounded.Set(999, 999)
+
+		Expect(bounded.Len()).To(Equal(capSize))
+
+		// Key 1 was at the tail and evicted by LRU instead of scanning to key 0.
+		_, ok = bounded.Get(1)
+		Expect(ok).To(BeFalse())
+
+		got, ok := bounded.Get(999)
+		Expect(ok).To(BeTrue())
+		Expect(got).To(Equal(999))
+
+		// Key 0 is still expired on Get.
+		_, ok = bounded.Get(0)
+		Expect(ok).To(BeFalse())
+	})
 })
 
 var _ = Describe("EmbedCache", func() {

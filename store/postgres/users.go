@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+var errNilGroup = errors.New("crosspost group is nil")
+
 type userStore struct {
 	pool *pgxpool.Pool
 }
@@ -76,10 +78,14 @@ func (u *userStore) UpdateUser(ctx context.Context, user *store.User) (*store.Us
 		return nil, store.ErrUserNotFound
 	}
 
-	return user, nil
+	return u.loadUser(ctx, user.ID)
 }
 
 func (u *userStore) CreateCrosspostGroup(ctx context.Context, userID string, group *store.Group) (*store.User, error) {
+	if group == nil {
+		return nil, errNilGroup
+	}
+
 	children := group.Children
 	if children == nil {
 		children = make([]string, 0)
@@ -101,6 +107,10 @@ func (u *userStore) CreateCrosspostGroup(ctx context.Context, userID string, gro
 }
 
 func (u *userStore) CreateCrosspostPair(ctx context.Context, userID string, pair *store.Group) (*store.User, error) {
+	if pair == nil {
+		return nil, errNilGroup
+	}
+
 	children := pair.Children
 	if children == nil {
 		children = make([]string, 0)

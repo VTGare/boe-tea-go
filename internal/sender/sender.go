@@ -38,6 +38,12 @@ type Sender interface {
 	// channel.
 	HasChannelPerms(guildID, channelID snowflake.ID, permissions discord.Permissions) (bool, error)
 
+	// CanMemberPost reports whether a user can view and post in a channel.
+	CanMemberPost(channelID, userID snowflake.ID) bool
+
+	// ChannelNSFW reports whether a channel is marked NSFW.
+	ChannelNSFW(channelID snowflake.ID) bool
+
 	// Expire schedules a message for deletion after the given
 	// duration, defaulting to 15 seconds.
 	Expire(message *discord.Message, after ...time.Duration)

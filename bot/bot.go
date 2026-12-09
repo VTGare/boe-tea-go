@@ -114,6 +114,11 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 
 	if err := open(ctx); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		b.shutdown(shutdownCtx)
+
 		return fmt.Errorf("failed to connect to Discord: %w", err)
 	}
 
