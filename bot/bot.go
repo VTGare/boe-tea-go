@@ -92,12 +92,12 @@ func (b *Bot) AddHandler(listener disgobot.EventListener) {
 // Start blocks until ctx ends. The client has either a shard manager or a
 // single gateway.
 func (b *Bot) Start(ctx context.Context) error {
-	b.Client.AddEventListeners(b.Router, disgobot.NewListenerFunc(b.WidgetDispatcher.Handle))
-	b.Client.AddEventListeners(b.listeners...)
-
 	b.StartTime = time.Now()
 	b.Stats = stats.New(b.Router, b.ArtworkProviders)
 	b.Context = ctx
+
+	b.Client.AddEventListeners(b.Router, disgobot.NewListenerFunc(b.WidgetDispatcher.Handle))
+	b.Client.AddEventListeners(b.listeners...)
 
 	// Syncing only needs REST, so commands are ready by the time the
 	// shards connect.
@@ -123,16 +123,27 @@ func (b *Bot) Start(ctx context.Context) error {
 	}
 
 	<-ctx.Done()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	b.Store.Close(shutdownCtx)
+	b.shutdown(shutdownCtx)
+
+	return nil
+}
+
+func (b *Bot) shutdown(ctx context.Context) {
+	if b.Client != nil {
+		b.Client.Close(ctx)
+	}
+
 	if b.Reposts != nil {
 		_ = b.Reposts.Close()
 	}
-	b.Client.Close(shutdownCtx)
 
-	return ctx.Err()
+	if b.Store != nil {
+		_ = b.Store.Close(ctx)
+	}
 }
 
 // SourceKey is artworks.SourceKey for whichever provider matches url, or

@@ -92,33 +92,41 @@ func initStore(ctx context.Context, cfg *config.Config) (store.Store, repost.Sto
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	cfg, err := config.Load(configPath())
 	if err != nil {
 		fmt.Println("Failed to load the config: ", err)
-		os.Exit(1)
+		return 1
 	}
 
 	if cfg.Discord.Token == "" {
 		fmt.Println("No Discord token. Set BOETEA_DISCORD_TOKEN or discord.token in config.json.")
-		os.Exit(1)
+		return 1
 	}
 
 	zapLogger, err := zap.NewProduction()
 	if err != nil {
 		fmt.Println(err)
-		os.Exit(1)
+		return 1
 	}
 
 	if cfg.Sentry != "" {
 		sentryOption, err := logger.Sentry(cfg.Sentry)
 		if err != nil {
 			fmt.Println("Error initializing Sentry: ", err)
-			os.Exit(1)
+			return 1
 		}
 		defer sentry.Flush(10 * time.Second)
 
 		zapLogger = zapLogger.WithOptions(sentryOption)
 	}
+
+	defer func() {
+		_ = zapLogger.Sync()
+	}()
 
 	log := zapLogger.Sugar()
 	slogger := slog.New(zapslog.NewHandler(zapLogger.Core()))
@@ -128,22 +136,26 @@ func main() {
 
 	st, reposts, err := initStore(ctx, cfg)
 	if err != nil {
-		log.Fatal(err)
+		log.Error(err)
+		return 1
 	}
 
 	ownerID, err := configID(cfg.Discord.AuthorID)
 	if err != nil {
-		log.Fatalf("invalid discord.author_id: %v", err)
+		log.Errorf("invalid discord.author_id: %v", err)
+		return 1
 	}
 
 	devGuildID, err := configID(cfg.Discord.DevGuildID)
 	if err != nil {
-		log.Fatalf("invalid discord.dev_guild_id: %v", err)
+		log.Errorf("invalid discord.dev_guild_id: %v", err)
+		return 1
 	}
 
 	client, err := newClient(cfg.Discord.Token, slogger)
 	if err != nil {
-		log.Fatal(err)
+		log.Error(err)
+		return 1
 	}
 
 	b := bot.New(cfg, client, st, log, reposts)
@@ -162,6 +174,8 @@ func main() {
 	if err := pixiv.LoadAuth(cfg.Pixiv.AuthToken, cfg.Pixiv.RefreshToken); err == nil {
 		log.Info("Successfully logged into Pixiv.")
 		b.AddProvider(pixiv.New(cfg.Pixiv.ProxyHost))
+	} else if cfg.Pixiv.AuthToken != "" || cfg.Pixiv.RefreshToken != "" {
+		log.Warnw("failed to log into Pixiv; Pixiv provider disabled", "error", err)
 	}
 
 	r := gumi.New(gumi.Config{
@@ -188,8 +202,11 @@ func main() {
 	commands.RegisterCommands(b)
 
 	if err := b.Start(ctx); err != nil {
-		log.Fatal(err)
+		log.Error(err)
+		return 1
 	}
+
+	return 0
 }
 
 // newClient asks Discord for the recommended shard count, so it needs a
@@ -212,7 +229,12 @@ func newClient(token string, log *slog.Logger) (*disgobot.Client, error) {
 			disgocache.WithCaches(disgocache.FlagGuilds, disgocache.FlagChannels, disgocache.FlagRoles, disgocache.FlagMembers),
 			// Permission checks only need the bot's own member.
 			disgocache.WithMemberCachePolicy(func(m discord.Member) bool {
-				return m.User.ID == client.ID()
+				id := client.ID()
+				if id == 0 {
+					id = client.ApplicationID
+				}
+
+				return id != 0 && m.User.ID == id
 			}),
 		),
 		// Listeners run on the shard's read loop otherwise, and one slow

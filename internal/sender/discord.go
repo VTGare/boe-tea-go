@@ -198,7 +198,12 @@ func (d *DiscordSender) channelPerms(channelID snowflake.ID, permissions discord
 		return true, fmt.Errorf("channel %v is not cached", channelID)
 	}
 
-	member, ok := d.client.Caches.Member(ch.GuildID(), d.client.ID())
+	selfID := d.client.ID()
+	if selfID == 0 {
+		selfID = d.client.ApplicationID
+	}
+
+	member, ok := d.client.Caches.Member(ch.GuildID(), selfID)
 	if !ok {
 		return true, fmt.Errorf("bot member in guild %v is not cached", ch.GuildID())
 	}

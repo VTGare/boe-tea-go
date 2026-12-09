@@ -12,6 +12,7 @@ import (
 
 	gt "github.com/VTGare/gumi/v2/gumitest"
 	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 	. "github.com/onsi/ginkgo/v2"
@@ -162,6 +163,28 @@ var _ = Describe("DiscordSender permissions", func() {
 		d, _ := newTestSender(c)
 
 		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, discord.PermissionManageMessages)
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ok).To(BeFalse())
+	})
+
+	It("falls back to ApplicationID when client ID is not cached yet", func() {
+		c, _ := gt.NewClient()
+		c.Caches = cache.New(cache.WithCaches(cache.FlagsAll))
+		c.Caches.AddGuild(discord.CacheGuild{Guild: discord.Guild{ID: gt.GuildID, OwnerID: testOwnerID}})
+		c.Caches.AddRole(discord.Role{ID: gt.GuildID, GuildID: gt.GuildID, Permissions: discord.PermissionViewChannel})
+		c.Caches.AddMember(discord.Member{GuildID: gt.GuildID, User: discord.User{ID: gt.AppID}})
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":       gt.ChannelID.String(),
+			"guild_id": gt.GuildID.String(),
+			"type":     discord.ChannelTypeGuildText,
+		}))
+
+		Expect(c.ID()).To(Equal(snowflake.ID(0)))
+
+		d, _ := newTestSender(c)
+
+		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, SendPermissions)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeFalse())

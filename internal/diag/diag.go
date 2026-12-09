@@ -83,24 +83,44 @@ func watch(ctx context.Context, log *zap.SugaredLogger, dumpDir string) {
 	}
 }
 
+func activeSys(mem runtime.MemStats) uint64 {
+	if mem.Sys > mem.HeapReleased {
+		return mem.Sys - mem.HeapReleased
+	}
+
+	return 0
+}
+
+func shouldDump(mem runtime.MemStats) bool {
+	return activeSys(mem) >= dumpThresholdBytes
+}
+
 func logSnapshot(log *zap.SugaredLogger, dumpDir string) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
+
+	active := activeSys(mem)
 
 	log.Infow(
 		"diagnostic memory snapshot",
 		"heap_alloc_mb", mem.HeapAlloc/1024/1024,
 		"heap_inuse_mb", mem.HeapInuse/1024/1024,
+		"heap_released_mb", mem.HeapReleased/1024/1024,
 		"sys_mb", mem.Sys/1024/1024,
+		"active_sys_mb", active/1024/1024,
 		"num_gc", mem.NumGC,
 		"goroutines", runtime.NumGoroutine(),
 	)
 
-	if mem.Sys < dumpThresholdBytes {
+	if !shouldDump(mem) {
 		return
 	}
 
-	log.Warnw("memory above dump threshold, writing profiles", "sys_mb", mem.Sys/1024/1024)
+	log.Warnw(
+		"memory above dump threshold, writing profiles",
+		"sys_mb", mem.Sys/1024/1024,
+		"active_sys_mb", active/1024/1024,
+	)
 
 	stamp := time.Now().UTC().Format("20060102-150405")
 
@@ -110,13 +130,13 @@ func logSnapshot(log *zap.SugaredLogger, dumpDir string) {
 }
 
 func writeProfiles(dumpDir, stamp string) error {
-	if err := os.MkdirAll(dumpDir, 0o755); err != nil {
+	if err := os.MkdirAll(dumpDir, 0o700); err != nil {
 		return err
 	}
 
 	pruneRing(dumpDir)
 
-	heap, err := os.Create(filepath.Join(dumpDir, "heap-"+stamp+".pprof"))
+	heap, err := os.OpenFile(filepath.Join(dumpDir, "heap-"+stamp+".pprof"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -131,7 +151,7 @@ func writeProfiles(dumpDir, stamp string) error {
 		return heapErr
 	}
 
-	stacks, err := os.Create(filepath.Join(dumpDir, "goroutine-"+stamp+".txt"))
+	stacks, err := os.OpenFile(filepath.Join(dumpDir, "goroutine-"+stamp+".txt"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}

@@ -94,6 +94,17 @@ var _ = Describe("Environment", func() {
 		Expect(*cfg.Discord).To(Equal(Discord{Token: "env-token", AuthorID: "1"}))
 	})
 
+	It("resets integer settings to zero when overridden with an empty env var", func() {
+		setenv("BOETEA_PPROF_PORT", "")
+		setenv("BOETEA_MEDIA_MAX_CONCURRENT", "")
+
+		cfg, err := Load(writeTempConfig(`{"debug": {"pprof_port": 16060}, "media": {"max_concurrent": 4}}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(cfg.Debug.PprofPort).To(Equal(0))
+		Expect(cfg.Media.MaxConcurrent).To(Equal(0))
+	})
+
 	It("puts the Mongo variables in the block that wins", func() {
 		setenv("BOETEA_MONGO_URI", "mongodb://env:27017")
 		setenv("BOETEA_MONGO_DATABASE", "env-db")
@@ -150,6 +161,31 @@ var _ = Describe("Quotes", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(cfg.RandomQuote(true)).To(BeEmpty())
+	})
+
+	It("picks randomly across multiple quotes and filters NSFW quotes when safe", func() {
+		cfg, err := Load(writeTempConfig(`{"quotes": [
+			{"content": "safe-1"},
+			{"content": "safe-2"},
+			{"content": "nsfw-1", "nsfw": true}
+		]}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		seenSafe := make(map[string]bool)
+		for range 100 {
+			q := cfg.RandomQuote(false)
+			Expect(q).To(Or(Equal("safe-1"), Equal("safe-2")))
+			seenSafe[q] = true
+		}
+		Expect(seenSafe).To(HaveLen(2))
+
+		seenAll := make(map[string]bool)
+		for range 200 {
+			q := cfg.RandomQuote(true)
+			Expect(q).To(Or(Equal("safe-1"), Equal("safe-2"), Equal("nsfw-1")))
+			seenAll[q] = true
+		}
+		Expect(seenAll).To(HaveLen(3))
 	})
 })
 

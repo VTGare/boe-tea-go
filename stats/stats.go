@@ -1,19 +1,17 @@
 package stats
 
 import (
-	"reflect"
 	"sort"
-	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/gumi/v2"
-	"go.uber.org/atomic"
 )
 
 type Stats struct {
-	Commands map[string]*atomic.Int64
-	Artworks map[string]*atomic.Int64
+	commands map[string]*atomic.Int64
+	artworks map[string]*atomic.Int64
 
 	mut sync.RWMutex
 }
@@ -28,78 +26,84 @@ func providerName(provider artworks.Provider) string {
 		return "unknown"
 	}
 
-	t := reflect.TypeOf(provider).String()
-	parts := strings.Split(t, ".")
-	if len(parts) < 2 {
-		return t
+	info := provider.Info()
+	if info.Label != "" {
+		return info.Label
 	}
 
-	return parts[1]
+	if info.Key != "" {
+		return info.Key
+	}
+
+	return "unknown"
 }
 
 func New(r *gumi.Router, providers []artworks.Provider) *Stats {
-	stats := &Stats{
-		Commands: map[string]*atomic.Int64{},
-		Artworks: map[string]*atomic.Int64{},
+	s := &Stats{
+		commands: make(map[string]*atomic.Int64),
+		artworks: make(map[string]*atomic.Int64),
 	}
 
-	for _, cmd := range r.Commands() {
-		cmd.Walk(func(c *gumi.Command) {
-			if c.IsGroup() {
-				return
-			}
+	if r != nil {
+		for _, cmd := range r.Commands() {
+			cmd.Walk(func(c *gumi.Command) {
+				if c.IsGroup() {
+					return
+				}
 
-			stats.Commands[c.QualifiedName()] = atomic.NewInt64(0)
-		})
+				s.commands[c.QualifiedName()] = &atomic.Int64{}
+			})
+		}
 	}
 
 	for _, provider := range providers {
-		t := providerName(provider)
-		stats.Artworks[t] = atomic.NewInt64(0)
+		s.artworks[providerName(provider)] = &atomic.Int64{}
 	}
 
-	return stats
+	return s
 }
 
-func (m *Stats) IncrementCommand(cmd string) {
-	m.mut.Lock()
-	defer m.mut.Unlock()
+func (s *Stats) increment(m map[string]*atomic.Int64, key string) {
+	s.mut.RLock()
+	count, ok := m[key]
+	s.mut.RUnlock()
 
-	count, ok := m.Commands[cmd]
-	if !ok {
-		count = atomic.NewInt64(0)
-		m.Commands[cmd] = count
+	if ok {
+		count.Add(1)
+		return
 	}
+
+	s.mut.Lock()
+	count, ok = m[key]
+	if !ok {
+		count = &atomic.Int64{}
+		m[key] = count
+	}
+	s.mut.Unlock()
 
 	count.Add(1)
 }
 
-func (m *Stats) IncrementArtwork(provider artworks.Provider) {
-	m.mut.Lock()
-	defer m.mut.Unlock()
-
-	t := providerName(provider)
-	count, ok := m.Artworks[t]
-	if !ok {
-		count = atomic.NewInt64(0)
-		m.Artworks[t] = count
-	}
-
-	count.Add(1)
+func (s *Stats) IncrementCommand(cmd string) {
+	s.increment(s.commands, cmd)
 }
 
-func (m *Stats) CommandStats() ([]Item, int64) {
-	m.mut.RLock()
-	defer m.mut.RUnlock()
-
-	return stats(m.Commands)
+func (s *Stats) IncrementArtwork(provider artworks.Provider) {
+	s.increment(s.artworks, providerName(provider))
 }
 
-func (m *Stats) ArtworkStats() ([]Item, int64) {
-	m.mut.RLock()
-	defer m.mut.RUnlock()
+func (s *Stats) CommandStats() ([]Item, int64) {
+	s.mut.RLock()
+	defer s.mut.RUnlock()
 
-	return stats(m.Artworks)
+	return stats(s.commands)
+}
+
+func (s *Stats) ArtworkStats() ([]Item, int64) {
+	s.mut.RLock()
+	defer s.mut.RUnlock()
+
+	return stats(s.artworks)
 }
 
 func stats(m map[string]*atomic.Int64) ([]Item, int64) {
@@ -119,7 +123,11 @@ func stats(m map[string]*atomic.Int64) ([]Item, int64) {
 	}
 
 	sort.Slice(items, func(i, j int) bool {
-		return items[i].Count > items[j].Count
+		if items[i].Count != items[j].Count {
+			return items[i].Count > items[j].Count
+		}
+
+		return items[i].Name < items[j].Name
 	})
 
 	return items, total

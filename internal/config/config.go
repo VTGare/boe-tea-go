@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
-	"time"
 
 	"github.com/VTGare/boe-tea-go/internal/spool"
-	"github.com/julien040/go-ternary"
 )
 
 // Config is an application configuration struct.
@@ -202,7 +200,12 @@ func (c *Config) applyEnv() error {
 
 	for _, i := range ints {
 		v, ok := os.LookupEnv(i.key)
-		if !ok || v == "" {
+		if !ok {
+			continue
+		}
+
+		if v == "" {
+			*i.dst = 0
 			continue
 		}
 
@@ -361,18 +364,14 @@ func (c *Config) StoreBackend() (ResolvedStore, error) {
 }
 
 func (c *Config) RandomQuote(nsfw bool) string {
-	quotes := ternary.If(
-		nsfw,
-		c.Quotes,
-		c.safeQuotes,
-	)
-
-	if l := len(quotes); l > 0 {
-		s := rand.NewSource(time.Now().Unix())
-		r := rand.New(s)
-
-		return quotes[r.Intn(l)].Content
+	quotes := c.safeQuotes
+	if nsfw {
+		quotes = c.Quotes
 	}
 
-	return ""
+	if len(quotes) == 0 {
+		return ""
+	}
+
+	return quotes[rand.IntN(len(quotes))].Content
 }
