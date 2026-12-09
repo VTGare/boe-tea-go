@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/VTGare/boe-tea-go/bot"
+	"github.com/VTGare/boe-tea-go/internal/cache"
 	"github.com/VTGare/boe-tea-go/internal/dgoutils"
 	"github.com/VTGare/boe-tea-go/internal/embeds"
 	"github.com/VTGare/boe-tea-go/messages"
@@ -17,6 +18,7 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/VTGare/gumi/v2"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
 )
 
 func artworksGroup(b *bot.Bot) []*gumi.Command {
@@ -279,20 +281,58 @@ func share(b *bot.Bot, defaultMode post.SkipMode) gumi.Handler {
 		}
 
 		sent, err := p.Send(reqCtx, run)
-		post.CacheResult(b.EmbedCache, run.AuthorID, run.ChannelID, run.MessageID, sent)
+		if !ctx.IsInteraction() {
+			post.CacheResult(b.EmbedCache, run.AuthorID, run.ChannelID, run.MessageID, sent)
 
-		if err != nil {
 			return err
 		}
 
-		// A prefix command's own message already shows who shared the link.
-		// Only a slash command needs a reply, since Discord expects one.
-		if !ctx.IsInteraction() {
-			return nil
+		if err != nil {
+			post.CacheCrossposts(b.EmbedCache, run.AuthorID, sent)
+
+			return err
 		}
 
-		return shareAck(ctx, run)
+		if err := shareAck(ctx, run); err != nil {
+			post.CacheCrossposts(b.EmbedCache, run.AuthorID, sent)
+
+			return err
+		}
+
+		cacheSlashShare(reqCtx, ctx, b, run, sent)
+
+		return nil
 	}
+}
+
+func cacheSlashShare(reqCtx context.Context, ctx *gumi.Context, b *bot.Bot, run post.Post, sent []*cache.MessageInfo) {
+	if b.EmbedCache == nil || len(sent) == 0 {
+		return
+	}
+
+	if ctx.Client != nil && ctx.Client.Rest != nil && ctx.Interaction != nil {
+		ack, err := ctx.Client.Rest.GetInteractionResponse(
+			ctx.Interaction.ApplicationID(),
+			ctx.Interaction.Token(),
+			rest.WithCtx(reqCtx),
+		)
+		if err == nil && ack != nil && ack.ID != 0 {
+			channelID := ack.ChannelID
+			if channelID == 0 {
+				channelID = run.ChannelID
+			}
+
+			post.CacheResult(b.EmbedCache, run.AuthorID, channelID, ack.ID, sent)
+
+			return
+		}
+
+		if err != nil && b.Log != nil {
+			b.Log.With("error", err).Debug("failed to fetch slash share ack message")
+		}
+	}
+
+	post.CacheCrossposts(b.EmbedCache, run.AuthorID, sent)
 }
 
 // shareAck says who shared which link. The link is wrapped in <> so

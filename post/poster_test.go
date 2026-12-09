@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/VTGare/boe-tea-go/artworks"
@@ -370,7 +371,7 @@ var _ = Describe("Delivering artwork", func() {
 
 		fetched := fetchResults{items: testItems(&stubArtwork{id: "a", images: 1})}
 
-		Expect(poster.finalize(run, guild, delivered.pages, fetched, runOpts{})).To(Succeed())
+		Expect(poster.finalize(context.Background(), guild, testChannelID, run, delivered.pages, fetched, runOpts{})).To(Succeed())
 		Expect(deps.fake.Reactions).To(HaveLen(2))
 	})
 
@@ -410,7 +411,7 @@ var _ = Describe("Repost notices", func() {
 	})
 
 	It("deletes the original, mentions the author, sends the notice, and expires it", func() {
-		Expect(poster.notifyReposts(guild, run, hits, 1)).To(Succeed())
+		Expect(poster.notifyReposts(context.Background(), guild, run, hits, 1)).To(Succeed())
 
 		Expect(deps.fake.Deleted).To(HaveLen(1))
 		Expect(deps.fake.Deleted[0].MessageID).To(Equal(testMessageID))
@@ -433,7 +434,7 @@ var _ = Describe("Repost notices", func() {
 	It("replies to the triggering message in notify mode", func() {
 		notifyGuild := &store.Guild{ID: testGuildID.String(), Repost: store.Repost{Mode: store.RepostNotify}}
 
-		Expect(poster.notifyReposts(notifyGuild, run, hits, 1)).To(Succeed())
+		Expect(poster.notifyReposts(context.Background(), notifyGuild, run, hits, 1)).To(Succeed())
 
 		Expect(deps.fake.Deleted).To(BeEmpty())
 		Expect(deps.fake.Complex).To(HaveLen(1))
@@ -446,7 +447,7 @@ var _ = Describe("Repost notices", func() {
 	It("keeps the original and replies when channel ManageMessages is denied", func() {
 		deps.fake.DeniedPerms = discord.PermissionManageMessages
 
-		Expect(poster.notifyReposts(guild, run, hits, 1)).To(Succeed())
+		Expect(poster.notifyReposts(context.Background(), guild, run, hits, 1)).To(Succeed())
 
 		Expect(deps.fake.Deleted).To(BeEmpty())
 		Expect(deps.fake.Complex).To(HaveLen(1))
@@ -467,7 +468,7 @@ var _ = Describe("Repost notices", func() {
 			providerLabel: "Stub",
 		}}
 
-		Expect(poster.notifyReposts(guild, run, crossHit, 1)).To(Succeed())
+		Expect(poster.notifyReposts(context.Background(), guild, run, crossHit, 1)).To(Succeed())
 		Expect(deps.fake.Complex[0].Message.Embeds[0].Description).To(ContainSubstring("<#202>"))
 	})
 
@@ -499,7 +500,7 @@ var _ = Describe("Repost notices", func() {
 	})
 
 	It("does nothing without reposts", func() {
-		Expect(poster.notifyReposts(guild, run, nil, 0)).To(Succeed())
+		Expect(poster.notifyReposts(context.Background(), guild, run, nil, 0)).To(Succeed())
 
 		Expect(deps.fake.Deleted).To(BeEmpty())
 		Expect(deps.fake.Complex).To(BeEmpty())
@@ -680,13 +681,68 @@ var _ = Describe("Sending posts", func() {
 		Expect(deps.reposts.created()[0].MessageID).To(Equal(testMessageID.String()))
 	})
 
+	It("returns early for non-artwork URLs without hitting stores or crossposting", func() {
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+
+		deps.match = matchProvider(provider)
+		deps.users.user = &store.User{
+			ID:        testAuthorID.String(),
+			Crosspost: true,
+			Groups: []*store.Group{{
+				Name:     "g",
+				Parent:   testChannelID.String(),
+				Children: []string{crossChannel.String()},
+			}},
+		}
+		deps.fake.ChannelGuilds = map[snowflake.ID]snowflake.ID{crossChannel: crossGuildID}
+		deps.fake.Members = map[sender.MemberKey]bool{{GuildID: crossGuildID, UserID: testAuthorID}: true}
+
+		sent, err := poster.Send(context.Background(), newTestRun(
+			"https://youtube.com/watch?v=abc",
+			"https://tenor.com/view/cat-123",
+		))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(BeNil())
+		Expect(deps.guilds.guildCalls()).To(Equal(0))
+		Expect(deps.users.calls()).To(Equal(0))
+		Expect(deps.fake.Complex).To(BeEmpty())
+	})
+
+	It("caches fetched artworks by provider key and ID", func() {
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+
+		deps.match = matchProvider(provider)
+
+		_, err := poster.Send(context.Background(), newTestRun("https://example.com/a"))
+		Expect(err).NotTo(HaveOccurred())
+
+		cached, ok := deps.artCache.Get("stub:a")
+		Expect(ok).To(BeTrue())
+		Expect(cached.ID()).To(Equal("a"))
+	})
+
 	It("stays silent for ignored users outside commands", func() {
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+
+		deps.match = matchProvider(provider)
 		deps.users.user = &store.User{ID: testAuthorID.String(), Ignore: true}
 
 		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/a"))
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sent).To(BeEmpty())
+		Expect(deps.users.calls()).To(Equal(1))
+		Expect(provider.findCalls()).To(BeEmpty())
 		Expect(deps.fake.Complex).To(BeEmpty())
 	})
 
@@ -1270,5 +1326,170 @@ var _ = Describe("Spooled file cleanup", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(delivered.pages).To(BeEmpty())
 		expectRemoved(rawFile, rawImg)
+	})
+})
+
+type permCheck struct {
+	guildID   snowflake.ID
+	channelID snowflake.ID
+	perms     discord.Permissions
+}
+
+type permRecordingSender struct {
+	*sender.FakeSender
+
+	mu           sync.Mutex
+	checks       []permCheck
+	deniedByChan map[snowflake.ID]discord.Permissions
+}
+
+func (s *permRecordingSender) HasChannelPerms(ctx context.Context, guildID, channelID snowflake.ID, perms discord.Permissions) (bool, error) {
+	s.mu.Lock()
+	s.checks = append(s.checks, permCheck{guildID: guildID, channelID: channelID, perms: perms})
+	denied := s.deniedByChan[channelID]
+	s.mu.Unlock()
+
+	if perms&denied != 0 {
+		return false, nil
+	}
+
+	return s.FakeSender.HasChannelPerms(ctx, guildID, channelID, perms)
+}
+
+func (s *permRecordingSender) permChecks() []permCheck {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return append([]permCheck(nil), s.checks...)
+}
+
+var _ = Describe("Finalize reactions", func() {
+	var (
+		poster *Poster
+		deps   *testDeps
+		guild  *store.Guild
+		run    Post
+	)
+
+	BeforeEach(func() {
+		poster, deps = newTestPoster()
+		guild = &store.Guild{
+			ID:      testGuildID.String(),
+			Posting: store.Posting{Limit: 10, Reactions: true},
+		}
+		run = newTestRun()
+	})
+
+	It("skips reactions when AddReactions permission is denied", func() {
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "a", images: 2},
+		), run, runOpts{})
+		Expect(err).NotTo(HaveOccurred())
+
+		deps.fake.DeniedPerms = discord.PermissionAddReactions
+		fetched := fetchResults{
+			items:         testItems(&stubArtwork{id: "a", images: 2}),
+			originTwitter: true,
+		}
+
+		Expect(poster.finalize(context.Background(), guild, testChannelID, run, delivered.pages, fetched, runOpts{})).To(Succeed())
+		Expect(deps.fake.Reactions).To(BeEmpty())
+	})
+
+	It("proceeds with reactions when permission lookup returns a cache-miss error", func() {
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "a", images: 1},
+		), run, runOpts{})
+		Expect(err).NotTo(HaveOccurred())
+
+		deps.fake.ChannelPerms = true
+		deps.fake.ChannelPermsErr = errors.New("channel not cached")
+		fetched := fetchResults{items: testItems(&stubArtwork{id: "a", images: 1})}
+
+		Expect(poster.finalize(context.Background(), guild, testChannelID, run, delivered.pages, fetched, runOpts{})).To(Succeed())
+		Expect(deps.fake.Reactions).To(HaveLen(2))
+	})
+
+	It("stops immediately after the first 403 without firing remaining page reactions", func() {
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "a", images: 3},
+		), run, runOpts{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(delivered.pages).To(HaveLen(3))
+
+		deps.fake.ReactErr = restError(http.StatusForbidden)
+		fetched := fetchResults{items: testItems(&stubArtwork{id: "a", images: 3})}
+
+		Expect(poster.finalize(context.Background(), guild, testChannelID, run, delivered.pages, fetched, runOpts{})).To(Succeed())
+		Expect(deps.fake.Reactions).To(HaveLen(1))
+		Expect(deps.fake.Reactions[0].Emoji).To(Equal("💖"))
+	})
+
+	It("stops immediately after a 403 on the origin tweet without reacting to pages", func() {
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "a", images: 2},
+		), run, runOpts{})
+		Expect(err).NotTo(HaveOccurred())
+
+		deps.fake.ReactErr = restError(http.StatusForbidden)
+		fetched := fetchResults{
+			items:         testItems(&stubArtwork{id: "a", images: 2}),
+			originTwitter: true,
+		}
+
+		Expect(poster.finalize(context.Background(), guild, testChannelID, run, delivered.pages, fetched, runOpts{})).To(Succeed())
+		Expect(deps.fake.Reactions).To(HaveLen(1))
+		Expect(deps.fake.Reactions[0].MessageID).To(Equal(testMessageID))
+		Expect(deps.fake.Reactions[0].Emoji).To(Equal("💖"))
+	})
+
+	It("checks AddReactions on the crosspost target channel rather than run.ChannelID", func() {
+		recSender := &permRecordingSender{
+			FakeSender: sender.NewFake(),
+			deniedByChan: map[snowflake.ID]discord.Permissions{
+				crossChannel: discord.PermissionAddReactions,
+			},
+		}
+		recSender.ChannelGuilds = map[snowflake.ID]snowflake.ID{crossChannel: crossGuildID}
+		recSender.Members = map[sender.MemberKey]bool{{GuildID: crossGuildID, UserID: testAuthorID}: true}
+		poster.deps.Sender = recSender
+
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+		deps.match = matchProvider(provider)
+		deps.guilds.guild = &store.Guild{
+			ID:      crossGuildID.String(),
+			Posting: store.Posting{Limit: 10, Crosspost: true, Reactions: true},
+		}
+
+		sent, err := poster.Crosspost(context.Background(), newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(recSender.ReactionsAdded()).To(BeEmpty())
+
+		var reactCheck *permCheck
+		for _, chk := range recSender.permChecks() {
+			if chk.perms.Has(discord.PermissionAddReactions) {
+				c := chk
+				reactCheck = &c
+			}
+		}
+
+		Expect(reactCheck).NotTo(BeNil())
+		Expect(reactCheck.guildID).To(Equal(crossGuildID))
+		Expect(reactCheck.channelID).To(Equal(crossChannel))
+
+		// Flip denial to the source channel; reactions should proceed on crossChannel.
+		recSender.deniedByChan = map[snowflake.ID]discord.Permissions{
+			testChannelID: discord.PermissionAddReactions,
+		}
+
+		sent, err = poster.Crosspost(context.Background(), newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(recSender.ReactionsAdded()).To(HaveLen(2))
+		Expect(recSender.ReactionsAdded()[0].ChannelID).To(Equal(crossChannel))
 	})
 })

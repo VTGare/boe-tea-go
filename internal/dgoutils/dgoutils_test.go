@@ -1,11 +1,14 @@
 package dgoutils_test
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"testing"
 
 	"github.com/VTGare/boe-tea-go/internal/dgoutils"
+	"github.com/disgoorg/disgo/rest"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -100,5 +103,21 @@ var _ = Describe("Range", func() {
 			Expect(arr[0]).To(Equal(math.MinInt))
 			Expect(arr[len(arr)-1]).To(Equal(math.MinInt + dgoutils.MaxRangeSpan - 1))
 		})
+	})
+})
+
+var _ = Describe("IsNotFound", func() {
+	It("returns true for 404 rest errors, including wrapped ones", func() {
+		notFound := &rest.Error{Response: &http.Response{StatusCode: http.StatusNotFound}}
+
+		Expect(dgoutils.IsNotFound(notFound)).To(BeTrue())
+		Expect(dgoutils.IsNotFound(fmt.Errorf("delete failed: %w", notFound))).To(BeTrue())
+	})
+
+	It("returns false for other statuses, nil responses, and non-rest errors", func() {
+		Expect(dgoutils.IsNotFound(&rest.Error{Response: &http.Response{StatusCode: http.StatusForbidden}})).To(BeFalse())
+		Expect(dgoutils.IsNotFound(&rest.Error{})).To(BeFalse())
+		Expect(dgoutils.IsNotFound(errors.New("boom"))).To(BeFalse())
+		Expect(dgoutils.IsNotFound(nil)).To(BeFalse())
 	})
 })

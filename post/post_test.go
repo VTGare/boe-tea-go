@@ -156,12 +156,25 @@ func (p *stubProvider) findCalls() []string {
 }
 
 type stubGuilds struct {
+	mu    sync.Mutex
 	guild *store.Guild
 	err   error
+	calls int
 }
 
 func (s *stubGuilds) Guild(context.Context, string) (*store.Guild, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+
 	return s.guild, s.err
+}
+
+func (s *stubGuilds) guildCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.calls
 }
 
 type deletedChannel struct {
@@ -171,14 +184,26 @@ type deletedChannel struct {
 }
 
 type stubUsers struct {
-	mu      sync.Mutex
-	user    *store.User
-	err     error
-	deleted []deletedChannel
+	mu        sync.Mutex
+	user      *store.User
+	err       error
+	userCalls int
+	deleted   []deletedChannel
 }
 
 func (s *stubUsers) User(context.Context, string) (*store.User, error) {
+	s.mu.Lock()
+	s.userCalls++
+	s.mu.Unlock()
+
 	return s.user, s.err
+}
+
+func (s *stubUsers) calls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.userCalls
 }
 
 func (s *stubUsers) DeleteCrosspostChannel(_ context.Context, userID, group, channel string) (*store.User, error) {

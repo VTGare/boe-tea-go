@@ -1,6 +1,7 @@
 package sender
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -41,6 +42,8 @@ type ChannelMemberKey struct {
 	UserID    snowflake.ID
 }
 
+var _ Sender = (*FakeSender)(nil)
+
 // FakeSender is a Sender for tests. It records every call and answers
 // lookups from its fields. Create it with NewFake so permission checks
 // pass by default.
@@ -71,9 +74,11 @@ type FakeSender struct {
 	// NSFWChannels marks channels as NSFW for ChannelNSFW lookups.
 	NSFWChannels map[snowflake.ID]bool
 
-	SendErr   error
-	DeleteErr error
-	ReactErr  error
+	SendErr        error
+	DeleteErr      error
+	DeleteErrByMsg map[snowflake.ID]error
+	ReactErr       error
+	ReactErrByMsg  map[snowflake.ID]error
 
 	// Skip makes every send return ErrSkipped, as if the bot lacked
 	// permissions.
@@ -99,7 +104,7 @@ func (f *FakeSender) nextMessage(channelID snowflake.ID) *discord.Message {
 	}
 }
 
-func (f *FakeSender) SendComplex(channelID snowflake.ID, message discord.MessageCreate) (*discord.Message, error) {
+func (f *FakeSender) SendComplex(_ context.Context, channelID snowflake.ID, message discord.MessageCreate) (*discord.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -120,7 +125,7 @@ func (f *FakeSender) SendComplex(channelID snowflake.ID, message discord.Message
 	return f.Complex[len(f.Complex)-1].Sent, nil
 }
 
-func (f *FakeSender) DeleteMessage(channelID, messageID snowflake.ID) error {
+func (f *FakeSender) DeleteMessage(_ context.Context, channelID, messageID snowflake.ID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -129,10 +134,14 @@ func (f *FakeSender) DeleteMessage(channelID, messageID snowflake.ID) error {
 		MessageID: messageID,
 	})
 
+	if err, ok := f.DeleteErrByMsg[messageID]; ok {
+		return err
+	}
+
 	return f.DeleteErr
 }
 
-func (f *FakeSender) AddReaction(channelID, messageID snowflake.ID, emoji string) error {
+func (f *FakeSender) AddReaction(_ context.Context, channelID, messageID snowflake.ID, emoji string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -142,10 +151,14 @@ func (f *FakeSender) AddReaction(channelID, messageID snowflake.ID, emoji string
 		Emoji:     emoji,
 	})
 
+	if err, ok := f.ReactErrByMsg[messageID]; ok {
+		return err
+	}
+
 	return f.ReactErr
 }
 
-func (f *FakeSender) HasChannelPerms(_, _ snowflake.ID, perms discord.Permissions) (bool, error) {
+func (f *FakeSender) HasChannelPerms(_ context.Context, _, _ snowflake.ID, perms discord.Permissions) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -160,7 +173,7 @@ func (f *FakeSender) HasChannelPerms(_, _ snowflake.ID, perms discord.Permission
 	return perms&f.DeniedPerms == 0, nil
 }
 
-func (f *FakeSender) ChannelGuildID(channelID snowflake.ID) (snowflake.ID, error) {
+func (f *FakeSender) ChannelGuildID(_ context.Context, channelID snowflake.ID) (snowflake.ID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -176,7 +189,7 @@ func (f *FakeSender) ChannelGuildID(channelID snowflake.ID) (snowflake.ID, error
 	return guildID, nil
 }
 
-func (f *FakeSender) IsMember(guildID, userID snowflake.ID) (bool, error) {
+func (f *FakeSender) IsMember(_ context.Context, guildID, userID snowflake.ID) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -187,7 +200,7 @@ func (f *FakeSender) IsMember(guildID, userID snowflake.ID) (bool, error) {
 	return f.Members[MemberKey{GuildID: guildID, UserID: userID}], nil
 }
 
-func (f *FakeSender) CanMemberPost(channelID, userID snowflake.ID) bool {
+func (f *FakeSender) CanMemberPost(_ context.Context, channelID, userID snowflake.ID) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -213,7 +226,7 @@ func (f *FakeSender) CanMemberPost(channelID, userID snowflake.ID) bool {
 	return true
 }
 
-func (f *FakeSender) ChannelNSFW(channelID snowflake.ID) bool {
+func (f *FakeSender) ChannelNSFW(_ context.Context, channelID snowflake.ID) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 

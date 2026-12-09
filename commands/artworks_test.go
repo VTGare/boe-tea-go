@@ -2,8 +2,14 @@ package commands
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"strings"
 
+	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/boe-tea-go/bot"
+	"github.com/VTGare/boe-tea-go/internal/cache"
+	"github.com/VTGare/boe-tea-go/internal/sender"
 	"github.com/VTGare/boe-tea-go/messages"
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/VTGare/gumi/v2"
@@ -174,5 +180,244 @@ var _ = Describe("leaderboard and search commands", func() {
 		Expect(st.called).To(BeTrue())
 		Expect(st.lastFilter.Query).To(Equal("$100"))
 		Expect(st.lastOpts.Limit).To(Equal(int64(10)))
+	})
+})
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type shareStubStore struct {
+	store.Store
+	guild *store.Guild
+	user  *store.User
+}
+
+func (s *shareStubStore) Guild(_ context.Context, _ string) (*store.Guild, error) {
+	return s.guild, nil
+}
+
+func (s *shareStubStore) User(_ context.Context, _ string) (*store.User, error) {
+	return s.user, nil
+}
+
+type shareStubArtwork struct {
+	id     string
+	images int
+}
+
+func (*shareStubArtwork) StoreArtwork() *store.Artwork { return &store.Artwork{} }
+
+func (a *shareStubArtwork) Render(_ context.Context) (artworks.Rendered, error) {
+	imgs := make([]artworks.RenderedImage, a.images)
+	for i := range imgs {
+		imgs[i] = artworks.RenderedImage{Preview: "https://example.com/img.png"}
+	}
+
+	return artworks.Rendered{
+		Title:  "Art " + a.id,
+		URL:    "https://example.com/" + a.id,
+		Images: imgs,
+	}, nil
+}
+
+func (a *shareStubArtwork) ID() string  { return a.id }
+func (a *shareStubArtwork) URL() string { return "https://example.com/" + a.id }
+func (a *shareStubArtwork) Len() int    { return a.images }
+
+type shareStubProvider struct {
+	url string
+	art *shareStubArtwork
+}
+
+func (p *shareStubProvider) Match(u string) (string, bool) {
+	if u == p.url {
+		return p.art.id, true
+	}
+
+	return "", false
+}
+
+func (p *shareStubProvider) Find(_ context.Context, _ string) (artworks.Artwork, error) {
+	return p.art, nil
+}
+
+func (*shareStubProvider) Info() artworks.Info {
+	return artworks.Info{Key: "stub", Label: "Stub"}
+}
+
+var _ = Describe("slash /share embed caching", func() {
+	const (
+		guildID   snowflake.ID = 2000
+		channelID snowflake.ID = 3000
+		ackMsgID  snowflake.ID = 7777
+		artURL                 = "https://example.com/art/1"
+	)
+
+	var (
+		client     *disgobot.Client
+		rec        *gumitest.Recorder
+		fakeSender *sender.FakeSender
+		ec         *cache.EmbedCache
+		router     *gumi.Router
+		lastErr    error
+		nextUID    snowflake.ID = 4300
+	)
+
+	BeforeEach(func() {
+		client, rec = gumitest.NewClient()
+		fakeSender = sender.NewFake()
+		ec = cache.NewEmbedCache()
+		lastErr = nil
+
+		st := &shareStubStore{
+			guild: &store.Guild{
+				ID:      guildID.String(),
+				Posting: store.Posting{Limit: 10},
+			},
+			user: &store.User{ID: "0"},
+		}
+
+		router = gumi.New(gumi.Config{
+			PrefixResolver: func(*disgobot.Client, snowflake.ID, snowflake.ID) []string {
+				return []string{"bt!"}
+			},
+			ErrorHandler: func(_ *gumi.Context, err error) {
+				lastErr = err
+			},
+		})
+
+		b := &bot.Bot{
+			Router:     router,
+			Store:      st,
+			Sender:     fakeSender,
+			EmbedCache: ec,
+		}
+		b.AddProvider(&shareStubProvider{
+			url: artURL,
+			art: &shareStubArtwork{id: "1", images: 2},
+		})
+		router.MustRegister(artworksGroup(b)...)
+	})
+
+	It("caches the real ack message ID as parent instead of Interaction.ID()", func() {
+		client.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/messages/@original") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     http.StatusText(http.StatusOK),
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"id":"` + ackMsgID.String() + `","channel_id":"` + channelID.String() + `"}`,
+					)),
+					Request: req,
+				}, nil
+			}
+
+			return rec.RoundTrip(req)
+		})
+
+		nextUID++
+		inter := gumitest.Command(nextUID, "share", gumitest.String("url", artURL)).
+			InGuild(guildID, channelID)
+		inter.Payload()["id"] = "999999"
+		ev := inter.Event(client)
+
+		router.HandleInteraction(ev)
+
+		Expect(lastErr).NotTo(HaveOccurred())
+		Expect(fakeSender.ComplexSent()).To(HaveLen(2))
+
+		_, hasSynthetic := ec.Get(channelID.String(), ev.Interaction.ID().String())
+		Expect(hasSynthetic).To(BeFalse())
+
+		parent, ok := ec.Get(channelID.String(), ackMsgID.String())
+		Expect(ok).To(BeTrue())
+		Expect(parent.IsParent).To(BeTrue())
+		Expect(parent.AuthorID).To(Equal(nextUID.String()))
+		Expect(parent.Children).To(HaveLen(2))
+
+		for _, sent := range fakeSender.ComplexSent() {
+			child, ok := ec.Get(channelID.String(), sent.Sent.ID.String())
+			Expect(ok).To(BeTrue())
+			Expect(child.IsParent).To(BeFalse())
+			Expect(child.AuthorID).To(Equal(nextUID.String()))
+		}
+	})
+
+	It("falls back to CacheCrossposts when GetInteractionResponse fails", func() {
+		client.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/messages/@original") {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Status:     http.StatusText(http.StatusInternalServerError),
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Request:    req,
+				}, nil
+			}
+
+			return rec.RoundTrip(req)
+		})
+
+		nextUID++
+		inter := gumitest.Command(nextUID, "share", gumitest.String("url", artURL)).
+			InGuild(guildID, channelID)
+		inter.Payload()["id"] = "999999"
+		ev := inter.Event(client)
+
+		router.HandleInteraction(ev)
+
+		Expect(lastErr).NotTo(HaveOccurred())
+		Expect(fakeSender.ComplexSent()).To(HaveLen(2))
+
+		_, hasSynthetic := ec.Get(channelID.String(), ev.Interaction.ID().String())
+		Expect(hasSynthetic).To(BeFalse())
+
+		for _, sent := range fakeSender.ComplexSent() {
+			child, ok := ec.Get(channelID.String(), sent.Sent.ID.String())
+			Expect(ok).To(BeTrue())
+			Expect(child.IsParent).To(BeFalse())
+			Expect(child.AuthorID).To(Equal(nextUID.String()))
+		}
+	})
+
+	It("still caches sent embeds via CacheCrossposts when shareAck fails", func() {
+		client.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPatch && strings.HasSuffix(req.URL.Path, "/messages/@original") {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Status:     http.StatusText(http.StatusInternalServerError),
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Request:    req,
+				}, nil
+			}
+
+			return rec.RoundTrip(req)
+		})
+
+		nextUID++
+		inter := gumitest.Command(nextUID, "share", gumitest.String("url", artURL)).
+			InGuild(guildID, channelID)
+		inter.Payload()["id"] = "999999"
+		ev := inter.Event(client)
+
+		router.HandleInteraction(ev)
+
+		Expect(lastErr).To(HaveOccurred())
+		Expect(fakeSender.ComplexSent()).To(HaveLen(2))
+
+		_, hasSynthetic := ec.Get(channelID.String(), ev.Interaction.ID().String())
+		Expect(hasSynthetic).To(BeFalse())
+
+		for _, sent := range fakeSender.ComplexSent() {
+			child, ok := ec.Get(channelID.String(), sent.Sent.ID.String())
+			Expect(ok).To(BeTrue())
+			Expect(child.IsParent).To(BeFalse())
+			Expect(child.AuthorID).To(Equal(nextUID.String()))
+		}
 	})
 })

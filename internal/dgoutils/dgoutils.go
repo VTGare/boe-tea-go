@@ -110,6 +110,13 @@ func IsForbidden(err error) bool {
 	return errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusForbidden
 }
 
+// IsNotFound reports whether Discord returned 404.
+func IsNotFound(err error) bool {
+	var restErr *rest.Error
+
+	return errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound
+}
+
 func SendDM(c *bot.Client, userID snowflake.ID, embed discord.Embed) error {
 	ch, err := c.Rest.CreateDMChannel(userID)
 	if err != nil {

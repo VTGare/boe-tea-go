@@ -64,7 +64,7 @@ func (r *Poster) fetch(ctx context.Context, guild *store.Guild, channelID snowfl
 		"channel_id", channelID,
 	)
 
-	if ok, err := r.deps.Sender.HasChannelPerms(dgoutils.ParseID(guild.ID), channelID, sender.SendPermissions); !ok {
+	if ok, err := r.deps.Sender.HasChannelPerms(ctx, dgoutils.ParseID(guild.ID), channelID, sender.SendPermissions); !ok {
 		log.Warn("skipping fetch, missing send permissions")
 
 		return fetchResults{}, nil
@@ -164,6 +164,16 @@ func (r *Poster) match(url string) (string, artworks.Provider) {
 	return r.deps.Match(url)
 }
 
+func (r *Poster) hasMatch(urls []string) bool {
+	for _, url := range urls {
+		if _, provider := r.match(url); provider != nil {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (r *Poster) doFetch(ctx context.Context, guild *store.Guild, channelID snowflake.ID, job fetchJob, opts runOpts) fetchSlot {
 	log := r.log.With(
 		"guild_id", guild.ID,
@@ -241,7 +251,7 @@ func (r *Poster) doFetch(ctx context.Context, guild *store.Guild, channelID snow
 }
 
 func (r *Poster) getOrFetch(ctx context.Context, provider artworks.Provider, id string) (artworks.Artwork, error) {
-	key := fmt.Sprintf("%T:%v", provider, id)
+	key := provider.Info().Key + ":" + id
 
 	if r.deps.ArtworkCache != nil {
 		if cached, ok := r.deps.ArtworkCache.Get(key); ok && cached != nil {
@@ -332,7 +342,7 @@ func (r *Poster) deliver(ctx context.Context, guild *store.Guild, channelID snow
 				continue
 			}
 
-			msg, err := r.deps.Sender.SendComplex(channelID, *message)
+			msg, err := r.deps.Sender.SendComplex(ctx, channelID, *message)
 			if err != nil {
 				if errors.Is(err, sender.ErrSkipped) {
 					continue
@@ -554,60 +564,118 @@ func applyLimit(bundles []render.Bundle, limit int) []render.Bundle {
 }
 
 // finalize does the follow-up after sending: stats and bookmark reactions.
-func (r *Poster) finalize(run Post, guild *store.Guild, pages []sentPage, fetched fetchResults, opts runOpts) error {
-	if r.deps.RecordArtwork != nil {
-		for _, item := range fetched.items {
-			if item.provider == nil {
-				continue
-			}
+func (r *Poster) finalize(ctx context.Context, guild *store.Guild, channelID snowflake.ID, run Post, pages []sentPage, fetched fetchResults, opts runOpts) error {
+	r.recordArtworkStats(fetched.items)
 
-			r.deps.RecordArtwork(item.provider)
-		}
+	if !guild.Posting.Reactions {
+		return nil
+	}
+
+	reactOrigin := !opts.isCommand && !opts.isCrosspost && fetched.originTwitter
+	reactPages := len(pages) > 0 && hasReactableMedia(fetched.items)
+
+	if !reactOrigin && !reactPages {
+		return nil
+	}
+
+	if !r.canReact(ctx, guild, channelID) {
+		return nil
 	}
 
 	errs := make([]error, 0)
 
-	if guild.Posting.Reactions && !opts.isCommand && !opts.isCrosspost && fetched.originTwitter {
-		if err := r.addBookmarkReactions(run.ChannelID, run.MessageID); err != nil {
+	if reactOrigin {
+		if err := r.addBookmarkReactions(ctx, run.ChannelID, run.MessageID); err != nil {
+			if dgoutils.IsForbidden(err) {
+				r.log.With("channel_id", run.ChannelID, "error", err).Debug("stopping reactions after 403")
+
+				return nil
+			}
+
 			r.log.With("error", err).Debug("failed to add bookmark reactions")
 
 			errs = append(errs, fmt.Errorf("failed to add bookmark reactions: %w", err))
 		}
 	}
 
-	if guild.Posting.Reactions && len(pages) > 0 {
-		mediaCount := 0
-		for _, item := range fetched.items {
-			if item.artwork == nil {
-				continue
-			}
-
-			mediaCount += item.artwork.Len()
-		}
-
-		// Imageless pages (e.g. text-only tweets) can't be bookmarked.
-		if mediaCount != 0 {
-			for _, page := range pages {
-				if page.msg == nil || page.embedURL == "" {
-					continue
-				}
-
-				err := r.addBookmarkReactions(page.msg.ChannelID, page.msg.ID)
-				if err != nil && !dgoutils.IsForbidden(err) {
-					wrapped := fmt.Errorf("failed to add reactions: %w", err)
-
-					errs = append(errs, &Error{Kind: classify(wrapped), Cause: wrapped})
-				}
-			}
-		}
+	if reactPages {
+		errs = append(errs, r.reactToPages(ctx, pages)...)
 	}
 
 	return errors.Join(errs...)
 }
 
-func (r *Poster) addBookmarkReactions(channelID, messageID snowflake.ID) error {
+func (r *Poster) recordArtworkStats(items []fetchedItem) {
+	if r.deps.RecordArtwork == nil {
+		return
+	}
+
+	for _, item := range items {
+		if item.provider == nil {
+			continue
+		}
+
+		r.deps.RecordArtwork(item.provider)
+	}
+}
+
+func hasReactableMedia(items []fetchedItem) bool {
+	for _, item := range items {
+		if item.artwork != nil && item.artwork.Len() > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (r *Poster) canReact(ctx context.Context, guild *store.Guild, channelID snowflake.ID) bool {
+	ok, err := r.deps.Sender.HasChannelPerms(
+		ctx,
+		dgoutils.ParseID(guild.ID),
+		channelID,
+		discord.PermissionViewChannel|discord.PermissionAddReactions,
+	)
+	if !ok && err == nil {
+		r.log.With("guild_id", guild.ID, "channel_id", channelID).Debug("skipping reactions, missing add-reactions permission")
+
+		return false
+	}
+
+	if err != nil {
+		r.log.With("guild_id", guild.ID, "channel_id", channelID, "error", err).Debug("permission lookup failed, attempting reactions")
+	}
+
+	return true
+}
+
+func (r *Poster) reactToPages(ctx context.Context, pages []sentPage) []error {
+	errs := make([]error, 0)
+
+	for _, page := range pages {
+		if page.msg == nil || page.embedURL == "" {
+			continue
+		}
+
+		if err := r.addBookmarkReactions(ctx, page.msg.ChannelID, page.msg.ID); err != nil {
+			if dgoutils.IsForbidden(err) {
+				r.log.With("channel_id", page.msg.ChannelID, "error", err).Debug("stopping reactions after 403")
+
+				break
+			}
+
+			wrapped := fmt.Errorf("failed to add reactions: %w", err)
+
+			errs = append(errs, &Error{Kind: classify(wrapped), Cause: wrapped})
+		}
+	}
+
+	return errs
+}
+
+func (r *Poster) addBookmarkReactions(ctx context.Context, channelID, messageID snowflake.ID) error {
 	for _, reaction := range []string{"💖", "🤤"} {
-		if err := r.deps.Sender.AddReaction(channelID, messageID, reaction); err != nil {
+		if err := r.deps.Sender.AddReaction(ctx, channelID, messageID, reaction); err != nil {
 			return err
 		}
 	}
@@ -627,14 +695,14 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 		"channel_id", channelID,
 	)
 
-	guildID, err := r.deps.Sender.ChannelGuildID(channelID)
+	guildID, err := r.deps.Sender.ChannelGuildID(ctx, channelID)
 	if err != nil {
 		log.With("error", err).Info("failed to crosspost")
 
 		return crossSlot{}
 	}
 
-	member, err := r.deps.Sender.IsMember(guildID, userID)
+	member, err := r.deps.Sender.IsMember(ctx, guildID, userID)
 	if err != nil {
 		log.With("error", err).Info("failed to check membership, keeping crosspost channel")
 
@@ -651,13 +719,13 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 		return crossSlot{}
 	}
 
-	if !r.deps.Sender.CanMemberPost(channelID, userID) {
+	if !r.deps.Sender.CanMemberPost(ctx, channelID, userID) {
 		log.Debug("skipping crosspost, member cannot post in target channel")
 
 		return crossSlot{}
 	}
 
-	if sourceNSFW && !r.deps.Sender.ChannelNSFW(channelID) {
+	if sourceNSFW && !r.deps.Sender.ChannelNSFW(ctx, channelID) {
 		log.Debug("skipping crosspost from NSFW channel to SFW channel")
 
 		return crossSlot{}
@@ -711,7 +779,7 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 
 	r.recordReposts(ctx, guild, channelID, run, opts, fetched, delivered)
 
-	if err := r.finalize(run, guild, delivered.pages, fetched, opts); err != nil {
+	if err := r.finalize(ctx, guild, channelID, run, delivered.pages, fetched, opts); err != nil {
 		errs = append(errs, err)
 	}
 

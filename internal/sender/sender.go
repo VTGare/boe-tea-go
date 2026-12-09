@@ -3,6 +3,7 @@
 package sender
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -15,34 +16,34 @@ import (
 var ErrSkipped = errors.New("sender: skipped, missing permissions")
 
 // SendPermissions is the permission set for posting artwork.
-const SendPermissions = discord.PermissionSendMessages | discord.PermissionEmbedLinks
+const SendPermissions = discord.PermissionViewChannel | discord.PermissionSendMessages | discord.PermissionEmbedLinks
 
 type Sender interface {
 	// SendComplex sends a message, skipping with ErrSkipped when the
 	// bot lacks the required permissions.
-	SendComplex(channelID snowflake.ID, message discord.MessageCreate) (*discord.Message, error)
+	SendComplex(ctx context.Context, channelID snowflake.ID, message discord.MessageCreate) (*discord.Message, error)
 
 	// DeleteMessage deletes a message, e.g. a repost in strict mode.
-	DeleteMessage(channelID, messageID snowflake.ID) error
+	DeleteMessage(ctx context.Context, channelID, messageID snowflake.ID) error
 
 	// AddReaction adds a bookmark reaction to a message.
-	AddReaction(channelID, messageID snowflake.ID, emoji string) error
+	AddReaction(ctx context.Context, channelID, messageID snowflake.ID, emoji string) error
 
 	// ChannelGuildID resolves which guild a channel belongs to.
-	ChannelGuildID(channelID snowflake.ID) (snowflake.ID, error)
+	ChannelGuildID(ctx context.Context, channelID snowflake.ID) (snowflake.ID, error)
 
 	// IsMember reports whether a user is in a guild.
-	IsMember(guildID, userID snowflake.ID) (bool, error)
+	IsMember(ctx context.Context, guildID, userID snowflake.ID) (bool, error)
 
 	// HasChannelPerms reports whether the bot holds permissions in a
 	// channel.
-	HasChannelPerms(guildID, channelID snowflake.ID, permissions discord.Permissions) (bool, error)
+	HasChannelPerms(ctx context.Context, guildID, channelID snowflake.ID, permissions discord.Permissions) (bool, error)
 
 	// CanMemberPost reports whether a user can view and post in a channel.
-	CanMemberPost(channelID, userID snowflake.ID) bool
+	CanMemberPost(ctx context.Context, channelID, userID snowflake.ID) bool
 
 	// ChannelNSFW reports whether a channel is marked NSFW.
-	ChannelNSFW(channelID snowflake.ID) bool
+	ChannelNSFW(ctx context.Context, channelID snowflake.ID) bool
 
 	// Expire schedules a message for deletion after the given
 	// duration, defaulting to 15 seconds.

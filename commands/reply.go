@@ -28,7 +28,7 @@ func serveWidget(ctx *gumi.Context, b *bot.Bot, w *widget.Widget) error {
 			return err
 		}
 	} else {
-		if _, err := b.Sender.SendComplex(ctx.ChannelID(), discord.MessageCreate{
+		if _, err := b.Sender.SendComplex(ctx.Context(), ctx.ChannelID(), discord.MessageCreate{
 			Embeds:     widget.Embeds(pages[:1]),
 			Components: w.Controls(),
 		}); err != nil {

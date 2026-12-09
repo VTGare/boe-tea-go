@@ -100,7 +100,16 @@ func newTestClient(overwrites ...map[string]any) *bot.Client {
 }
 
 func denyEveryone(perms discord.Permissions) map[string]any {
-	return map[string]any{"id": gt.GuildID.String(), "type": 0, "allow": "0", "deny": strconv.FormatInt(int64(perms), 10)}
+	return overwriteEveryone(0, perms)
+}
+
+func overwriteEveryone(allow, deny discord.Permissions) map[string]any {
+	return map[string]any{
+		"id":    gt.GuildID.String(),
+		"type":  0,
+		"allow": strconv.FormatInt(int64(allow), 10),
+		"deny":  strconv.FormatInt(int64(deny), 10),
+	}
 }
 
 func newTestSender(c *bot.Client) (*DiscordSender, *discordAPI) {
@@ -114,19 +123,33 @@ func newTestSender(c *bot.Client) (*DiscordSender, *discordAPI) {
 }
 
 var _ = Describe("DiscordSender permissions", func() {
-	It("allows posting with send and embed permissions", func() {
+	ctx := context.Background()
+
+	It("allows posting with view, send, and embed permissions", func() {
 		d, _ := newTestSender(newTestClient())
 
-		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, SendPermissions)
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, gt.ChannelID, SendPermissions)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
 	})
 
+	It("requires ViewChannel in SendPermissions", func() {
+		d, api := newTestSender(newTestClient(denyEveryone(discord.PermissionViewChannel)))
+
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, gt.ChannelID, SendPermissions)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ok).To(BeFalse())
+
+		_, err = d.SendComplex(ctx, gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
+		Expect(err).To(MatchError(ErrSkipped))
+		Expect(api.Requests()).To(BeEmpty())
+	})
+
 	It("denies posting when the channel overwrite revokes send", func() {
 		d, _ := newTestSender(newTestClient(denyEveryone(discord.PermissionSendMessages)))
 
-		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, SendPermissions)
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, gt.ChannelID, SendPermissions)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeFalse())
@@ -135,7 +158,7 @@ var _ = Describe("DiscordSender permissions", func() {
 	It("fails open on unknown channels", func() {
 		d, _ := newTestSender(newTestClient())
 
-		ok, err := d.HasChannelPerms(gt.GuildID, 1, SendPermissions)
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, 1, SendPermissions)
 
 		Expect(err).To(HaveOccurred())
 		Expect(ok).To(BeTrue())
@@ -144,7 +167,7 @@ var _ = Describe("DiscordSender permissions", func() {
 	It("allows everything in DMs", func() {
 		d, _ := newTestSender(newTestClient())
 
-		ok, err := d.HasChannelPerms(0, 1, SendPermissions)
+		ok, err := d.HasChannelPerms(ctx, 0, 1, SendPermissions)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
@@ -155,7 +178,7 @@ var _ = Describe("DiscordSender permissions", func() {
 		c.Caches.AddMember(discord.Member{GuildID: gt.GuildID, User: discord.User{ID: gt.BotID}, RoleIDs: []snowflake.ID{testRoleID}})
 		d, _ := newTestSender(c)
 
-		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, discord.PermissionManageMessages)
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, gt.ChannelID, discord.PermissionManageMessages)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
@@ -166,7 +189,7 @@ var _ = Describe("DiscordSender permissions", func() {
 		c.Caches.AddMember(discord.Member{GuildID: gt.GuildID, User: discord.User{ID: gt.BotID}, RoleIDs: []snowflake.ID{testRoleID}})
 		d, _ := newTestSender(c)
 
-		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, discord.PermissionManageMessages)
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, gt.ChannelID, discord.PermissionManageMessages)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeFalse())
@@ -188,18 +211,99 @@ var _ = Describe("DiscordSender permissions", func() {
 
 		d, _ := newTestSender(c)
 
-		ok, err := d.HasChannelPerms(gt.GuildID, gt.ChannelID, SendPermissions)
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, gt.ChannelID, SendPermissions)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeFalse())
 	})
+
+	Context("threads", func() {
+		const (
+			threadID         snowflake.ID = 3200
+			uncachedParentID snowflake.ID = 3201
+			orphanThreadID   snowflake.ID = 3202
+		)
+
+		addThread := func(c *bot.Client, id, parentID snowflake.ID) {
+			c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+				"id":        id.String(),
+				"guild_id":  gt.GuildID.String(),
+				"parent_id": parentID.String(),
+				"type":      discord.ChannelTypeGuildPublicThread,
+			}))
+		}
+
+		It("allows sending in a thread when parent grants SendMessagesInThreads without SendMessages", func() {
+			c := newTestClient(overwriteEveryone(discord.PermissionSendMessagesInThreads, discord.PermissionSendMessages))
+			addThread(c, threadID, gt.ChannelID)
+			d, api := newTestSender(c)
+
+			ok, err := d.HasChannelPerms(ctx, gt.GuildID, gt.ChannelID, SendPermissions)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeFalse())
+
+			ok, err = d.HasChannelPerms(ctx, gt.GuildID, threadID, SendPermissions)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeTrue())
+
+			_, err = d.SendComplex(ctx, threadID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(api.Requests()).To(Equal([]string{fmt.Sprintf("POST /api/v10/channels/%d/messages", threadID)}))
+		})
+
+		It("skips sending in a thread when parent denies SendMessagesInThreads", func() {
+			c := newTestClient(denyEveryone(discord.PermissionSendMessagesInThreads))
+			c.Caches.AddRole(discord.Role{
+				ID:      gt.GuildID,
+				GuildID: gt.GuildID,
+				Permissions: discord.PermissionViewChannel | discord.PermissionSendMessages |
+					discord.PermissionSendMessagesInThreads | discord.PermissionEmbedLinks,
+			})
+			addThread(c, threadID, gt.ChannelID)
+			d, api := newTestSender(c)
+
+			ok, err := d.HasChannelPerms(ctx, gt.GuildID, threadID, SendPermissions)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeFalse())
+
+			_, err = d.SendComplex(ctx, threadID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
+			Expect(err).To(MatchError(ErrSkipped))
+			Expect(api.Requests()).To(BeEmpty())
+		})
+
+		It("skips sending in a thread when parent denies ViewChannel", func() {
+			c := newTestClient(overwriteEveryone(discord.PermissionSendMessagesInThreads, discord.PermissionViewChannel))
+			addThread(c, threadID, gt.ChannelID)
+			d, api := newTestSender(c)
+
+			ok, err := d.HasChannelPerms(ctx, gt.GuildID, threadID, SendPermissions)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ok).To(BeFalse())
+
+			_, err = d.SendComplex(ctx, threadID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
+			Expect(err).To(MatchError(ErrSkipped))
+			Expect(api.Requests()).To(BeEmpty())
+		})
+
+		It("fails open when the thread parent channel is not cached", func() {
+			c := newTestClient()
+			addThread(c, orphanThreadID, uncachedParentID)
+			d, _ := newTestSender(c)
+
+			ok, err := d.HasChannelPerms(ctx, gt.GuildID, orphanThreadID, SendPermissions)
+			Expect(err).To(HaveOccurred())
+			Expect(ok).To(BeTrue())
+		})
+	})
 })
 
 var _ = Describe("DiscordSender sends", func() {
+	bg := context.Background()
+
 	It("posts messages the bot is allowed to send", func() {
 		d, api := newTestSender(newTestClient())
 
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(api.Requests()).To(Equal([]string{"POST /api/v10/channels/3000/messages"}))
@@ -208,7 +312,7 @@ var _ = Describe("DiscordSender sends", func() {
 	It("skips sends the bot has no permission for", func() {
 		d, api := newTestSender(newTestClient(denyEveryone(discord.PermissionEmbedLinks)))
 
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
 
 		Expect(err).To(MatchError(ErrSkipped))
 		Expect(api.Requests()).To(BeEmpty())
@@ -217,7 +321,7 @@ var _ = Describe("DiscordSender sends", func() {
 	It("needs attach permission for files", func() {
 		d, _ := newTestSender(newTestClient(denyEveryone(discord.PermissionAttachFiles)))
 
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{
 			Files: []*discord.File{discord.NewFile("v.mp4", "", strings.NewReader("video"))},
 		})
 
@@ -233,7 +337,7 @@ var _ = Describe("DiscordSender sends", func() {
 		failing := &discordAPI{statuses: []int{http.StatusBadGateway}}
 		c.Rest.HTTPClient().Transport = roundTrips(failing, rec)
 
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{
 			Files: []*discord.File{discord.NewFile("v.mp4", "", strings.NewReader("video"))},
 		})
 
@@ -247,7 +351,7 @@ var _ = Describe("DiscordSender sends", func() {
 		d, api := newTestSender(newTestClient())
 		api.statuses = []int{500, 500, 500, 500, 500}
 
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{}}})
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{}}})
 
 		Expect(err).To(HaveOccurred())
 		Expect(api.Requests()).To(HaveLen(4))
@@ -257,7 +361,7 @@ var _ = Describe("DiscordSender sends", func() {
 		d, api := newTestSender(newTestClient())
 		api.statuses = []int{http.StatusForbidden}
 
-		Expect(d.DeleteMessage(gt.ChannelID, 1)).NotTo(Succeed())
+		Expect(d.DeleteMessage(bg, gt.ChannelID, 1)).NotTo(Succeed())
 		Expect(api.Requests()).To(HaveLen(1))
 	})
 
@@ -267,7 +371,7 @@ var _ = Describe("DiscordSender sends", func() {
 		d := NewDiscordSender(context.Background(), c, nil)
 		d.backoff = time.Millisecond
 
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Content: "hello"})
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{Content: "hello"})
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rec.Requests()).To(HaveLen(1))
@@ -282,7 +386,7 @@ var _ = Describe("DiscordSender sends", func() {
 		d := NewDiscordSender(context.Background(), c, nil)
 		d.backoff = time.Millisecond
 
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{
 			Content: "hello",
 			Nonce:   "caller-nonce",
 		})
@@ -322,16 +426,48 @@ var _ = Describe("DiscordSender sends", func() {
 		}()
 
 		start := time.Now()
-		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Content: "hello"})
+		_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{Content: "hello"})
 
 		Expect(err).To(HaveOccurred())
 		Expect(time.Since(start)).To(BeNumerically("<", time.Second))
 		Expect(api.Requests()).To(HaveLen(1))
 	})
+
+	It("stops retrying promptly when the request context is cancelled while the sender context is active", func() {
+		d, api := newTestSender(newTestClient())
+		api.statuses = []int{http.StatusBadGateway, http.StatusBadGateway}
+		d.backoff = 10 * time.Second
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+
+		start := time.Now()
+		_, err := d.SendComplex(reqCtx, gt.ChannelID, discord.MessageCreate{Content: "hello"})
+
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+		Expect(time.Since(start)).To(BeNumerically("<", time.Second))
+		Expect(api.Requests()).To(HaveLen(1))
+	})
+
+	It("fails immediately without sending when the request context is already cancelled", func() {
+		d, api := newTestSender(newTestClient())
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := d.SendComplex(reqCtx, gt.ChannelID, discord.MessageCreate{Content: "hello"})
+
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+		Expect(api.Requests()).To(BeEmpty())
+	})
 })
 
 var _ = Describe("DiscordSender spool cleanup", func() {
 	var dir string
+	bg := context.Background()
 
 	BeforeEach(func() {
 		dir = GinkgoT().TempDir()
@@ -357,7 +493,7 @@ var _ = Describe("DiscordSender spool cleanup", func() {
 		f, err := spool.Download("sender-test-*.mp4", strings.NewReader("video"), 1024)
 		Expect(err).NotTo(HaveOccurred())
 
-		_, err = d.SendComplex(gt.ChannelID, discord.MessageCreate{
+		_, err = d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{
 			Files: []*discord.File{{Name: "v.mp4", Reader: f}},
 		})
 
@@ -387,7 +523,32 @@ var _ = Describe("DiscordSender spool cleanup", func() {
 			cancel()
 		}()
 
-		_, err = d.SendComplex(gt.ChannelID, discord.MessageCreate{
+		_, err = d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{
+			Files: []*discord.File{{Name: "v.mp4", Reader: f}},
+		})
+
+		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+		Expect(api.Requests()).To(BeEmpty())
+		expectRemoved(f)
+	})
+
+	It("removes spooled files when the request context is cancelled while spool slots are full", func() {
+		release, err := spool.Acquire(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		defer release()
+
+		d, api := newTestSender(newTestClient())
+
+		f, err := spool.Download("sender-test-*.mp4", strings.NewReader("video"), 1024)
+		Expect(err).NotTo(HaveOccurred())
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+
+		_, err = d.SendComplex(reqCtx, gt.ChannelID, discord.MessageCreate{
 			Files: []*discord.File{{Name: "v.mp4", Reader: f}},
 		})
 
@@ -398,10 +559,12 @@ var _ = Describe("DiscordSender spool cleanup", func() {
 })
 
 var _ = Describe("DiscordSender lookups", func() {
+	ctx := context.Background()
+
 	It("finds a cached channel's guild without asking Discord", func() {
 		d, api := newTestSender(newTestClient())
 
-		Expect(d.ChannelGuildID(gt.ChannelID)).To(Equal(gt.GuildID))
+		Expect(d.ChannelGuildID(ctx, gt.ChannelID)).To(Equal(gt.GuildID))
 		Expect(api.Requests()).To(BeEmpty())
 	})
 
@@ -409,14 +572,14 @@ var _ = Describe("DiscordSender lookups", func() {
 		d, api := newTestSender(newTestClient())
 		api.statuses = []int{http.StatusNotFound}
 
-		Expect(d.IsMember(gt.GuildID, testUserID)).To(BeFalse())
+		Expect(d.IsMember(ctx, gt.GuildID, testUserID)).To(BeFalse())
 	})
 
 	It("surfaces other member lookup errors", func() {
 		d, api := newTestSender(newTestClient())
 		api.statuses = []int{http.StatusForbidden}
 
-		_, err := d.IsMember(gt.GuildID, testUserID)
+		_, err := d.IsMember(ctx, gt.GuildID, testUserID)
 
 		Expect(err).To(HaveOccurred())
 	})
@@ -567,44 +730,46 @@ var _ = Describe("DiscordSender CanMemberPost and ChannelNSFW", func() {
 		return d, c
 	}
 
+	ctx := context.Background()
+
 	It("allows posting in regular channels when member has view and send permissions", func() {
 		d, _ := newAccessSender()
 
-		Expect(d.CanMemberPost(gt.ChannelID, testUserID)).To(BeTrue())
-		Expect(d.CanMemberPost(deniedChanID, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(ctx, gt.ChannelID, testUserID)).To(BeTrue())
+		Expect(d.CanMemberPost(ctx, deniedChanID, testUserID)).To(BeFalse())
 	})
 
 	It("resolves uncached channels via REST and denies unknown channels", func() {
 		d, _ := newAccessSender()
 
-		Expect(d.CanMemberPost(uncachedChanID, testUserID)).To(BeTrue())
-		Expect(d.CanMemberPost(missingChanID, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(ctx, uncachedChanID, testUserID)).To(BeTrue())
+		Expect(d.CanMemberPost(ctx, missingChanID, testUserID)).To(BeFalse())
 	})
 
 	It("checks SendMessagesInThreads on the parent channel for threads", func() {
 		d, _ := newAccessSender()
 
-		Expect(d.CanMemberPost(pubThreadID, testUserID)).To(BeTrue())
-		Expect(d.CanMemberPost(noThreadSendTh, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(ctx, pubThreadID, testUserID)).To(BeTrue())
+		Expect(d.CanMemberPost(ctx, noThreadSendTh, testUserID)).To(BeFalse())
 	})
 
 	It("enforces private thread membership unless member has ManageThreads", func() {
 		d, _ := newAccessSender()
 
-		Expect(d.CanMemberPost(privThreadID, testUserID)).To(BeFalse())
-		Expect(d.CanMemberPost(privThreadID, threadMemberID)).To(BeTrue())
-		Expect(d.CanMemberPost(privThreadID, modUserID)).To(BeTrue())
+		Expect(d.CanMemberPost(ctx, privThreadID, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(ctx, privThreadID, threadMemberID)).To(BeTrue())
+		Expect(d.CanMemberPost(ctx, privThreadID, modUserID)).To(BeTrue())
 	})
 
 	It("detects NSFW channels and threads inheriting from NSFW parents", func() {
 		d, _ := newAccessSender()
 
-		Expect(d.ChannelNSFW(nsfwChanID)).To(BeTrue())
-		Expect(d.ChannelNSFW(gt.ChannelID)).To(BeFalse())
-		Expect(d.ChannelNSFW(nsfwThreadID)).To(BeTrue())
-		Expect(d.ChannelNSFW(sfwThreadID)).To(BeFalse())
-		Expect(d.ChannelNSFW(uncachedNSFWID)).To(BeTrue())
-		Expect(d.ChannelNSFW(missingChanID)).To(BeFalse())
+		Expect(d.ChannelNSFW(ctx, nsfwChanID)).To(BeTrue())
+		Expect(d.ChannelNSFW(ctx, gt.ChannelID)).To(BeFalse())
+		Expect(d.ChannelNSFW(ctx, nsfwThreadID)).To(BeTrue())
+		Expect(d.ChannelNSFW(ctx, sfwThreadID)).To(BeFalse())
+		Expect(d.ChannelNSFW(ctx, uncachedNSFWID)).To(BeTrue())
+		Expect(d.ChannelNSFW(ctx, missingChanID)).To(BeFalse())
 	})
 })
 
@@ -632,35 +797,36 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 var _ = Describe("FakeSender", func() {
 	var fake *FakeSender
+	ctx := context.Background()
 
 	BeforeEach(func() {
 		fake = NewFake()
 	})
 
 	It("defaults to allowing every permission check and honors DeniedPerms", func() {
-		ok, err := fake.HasChannelPerms(1, 2, SendPermissions)
+		ok, err := fake.HasChannelPerms(ctx, 1, 2, SendPermissions)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
 
 		fake.DeniedPerms = discord.PermissionManageMessages
-		ok, err = fake.HasChannelPerms(1, 2, discord.PermissionManageMessages)
+		ok, err = fake.HasChannelPerms(ctx, 1, 2, discord.PermissionManageMessages)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeFalse())
 
-		ok, err = fake.HasChannelPerms(1, 2, SendPermissions)
+		ok, err = fake.HasChannelPerms(ctx, 1, 2, SendPermissions)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ok).To(BeTrue())
 	})
 
 	It("records sends with incrementing message IDs", func() {
-		first, err := fake.SendComplex(2, discord.MessageCreate{Content: "one"})
+		first, err := fake.SendComplex(ctx, 2, discord.MessageCreate{Content: "one"})
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(first.ID).NotTo(BeZero())
 
-		second, err := fake.SendComplex(2, discord.MessageCreate{Embeds: []discord.Embed{{Title: "two"}}})
+		second, err := fake.SendComplex(ctx, 2, discord.MessageCreate{Embeds: []discord.Embed{{Title: "two"}}})
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(second.ID).NotTo(Equal(first.ID))
@@ -673,7 +839,7 @@ var _ = Describe("FakeSender", func() {
 	It("skips sends when configured to skip", func() {
 		fake.Skip = true
 
-		_, err := fake.SendComplex(2, discord.MessageCreate{})
+		_, err := fake.SendComplex(ctx, 2, discord.MessageCreate{})
 
 		Expect(err).To(MatchError(ErrSkipped))
 		Expect(fake.Complex).To(BeEmpty())
@@ -682,14 +848,14 @@ var _ = Describe("FakeSender", func() {
 	It("surfaces send errors to the caller", func() {
 		fake.SendErr = errTestBoom
 
-		_, err := fake.SendComplex(2, discord.MessageCreate{})
+		_, err := fake.SendComplex(ctx, 2, discord.MessageCreate{})
 
 		Expect(err).To(MatchError(errTestBoom))
 	})
 
 	It("records deletes, reactions, and expired messages", func() {
-		Expect(fake.DeleteMessage(2, 3)).To(Succeed())
-		Expect(fake.AddReaction(2, 3, "💖")).To(Succeed())
+		Expect(fake.DeleteMessage(ctx, 2, 3)).To(Succeed())
+		Expect(fake.AddReaction(ctx, 2, 3, "💖")).To(Succeed())
 
 		fake.Expire(&discord.Message{ID: 3})
 
@@ -699,23 +865,36 @@ var _ = Describe("FakeSender", func() {
 		Expect(fake.Expired).To(HaveLen(1))
 	})
 
+	It("honors per-message delete and reaction errors before global fallbacks", func() {
+		errSpecific := errors.New("specific")
+		fake.DeleteErr = errTestBoom
+		fake.DeleteErrByMsg = map[snowflake.ID]error{10: errSpecific}
+		fake.ReactErr = errTestBoom
+		fake.ReactErrByMsg = map[snowflake.ID]error{20: errSpecific}
+
+		Expect(fake.DeleteMessage(ctx, 2, 10)).To(MatchError(errSpecific))
+		Expect(fake.DeleteMessage(ctx, 2, 11)).To(MatchError(errTestBoom))
+		Expect(fake.AddReaction(ctx, 2, 20, "💖")).To(MatchError(errSpecific))
+		Expect(fake.AddReaction(ctx, 2, 21, "💖")).To(MatchError(errTestBoom))
+	})
+
 	It("answers channel guilds and membership", func() {
 		fake.ChannelGuilds = map[snowflake.ID]snowflake.ID{2: 1}
 		fake.Members = map[MemberKey]bool{{GuildID: 1, UserID: testUserID}: true}
 
-		Expect(fake.ChannelGuildID(2)).To(Equal(snowflake.ID(1)))
-		Expect(fake.IsMember(1, testUserID)).To(BeTrue())
-		Expect(fake.IsMember(1, testOwnerID)).To(BeFalse())
+		Expect(fake.ChannelGuildID(ctx, 2)).To(Equal(snowflake.ID(1)))
+		Expect(fake.IsMember(ctx, 1, testUserID)).To(BeTrue())
+		Expect(fake.IsMember(ctx, 1, testOwnerID)).To(BeFalse())
 	})
 
 	It("reports unknown channels and surfaces read errors", func() {
-		_, err := fake.ChannelGuildID(9)
+		_, err := fake.ChannelGuildID(ctx, 9)
 
 		Expect(err).To(HaveOccurred())
 
 		fake.MemberErr = errTestBoom
 
-		_, err = fake.IsMember(1, testUserID)
+		_, err = fake.IsMember(ctx, 1, testUserID)
 
 		Expect(err).To(MatchError(errTestBoom))
 	})
@@ -724,13 +903,13 @@ var _ = Describe("FakeSender", func() {
 		fake.ChannelGuilds = map[snowflake.ID]snowflake.ID{2: 1}
 		fake.Members = map[MemberKey]bool{{GuildID: 1, UserID: testUserID}: true}
 
-		Expect(fake.CanMemberPost(2, testUserID)).To(BeTrue())
+		Expect(fake.CanMemberPost(ctx, 2, testUserID)).To(BeTrue())
 
 		fake.DeniedPost = map[ChannelMemberKey]bool{{ChannelID: 2, UserID: testUserID}: true}
-		Expect(fake.CanMemberPost(2, testUserID)).To(BeFalse())
+		Expect(fake.CanMemberPost(ctx, 2, testUserID)).To(BeFalse())
 
-		Expect(fake.ChannelNSFW(2)).To(BeFalse())
+		Expect(fake.ChannelNSFW(ctx, 2)).To(BeFalse())
 		fake.NSFWChannels = map[snowflake.ID]bool{2: true}
-		Expect(fake.ChannelNSFW(2)).To(BeTrue())
+		Expect(fake.ChannelNSFW(ctx, 2)).To(BeTrue())
 	})
 })

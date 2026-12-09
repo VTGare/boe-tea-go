@@ -74,6 +74,10 @@ func NewPoster(deps Deps) *Poster {
 
 // Send posts the artworks for run.
 func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, error) {
+	if !r.hasMatch(run.URLs) {
+		return nil, nil
+	}
+
 	guild, err := r.deps.Guilds.Guild(ctx, dgoutils.IDString(run.GuildID))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get a guild: %w", err)
@@ -118,22 +122,24 @@ func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, erro
 	raced := r.recordReposts(ctx, guild, run.ChannelID, run, opts, fetched, delivered)
 	allReposts := append(fetched.reposts, raced...)
 
-	if err := r.finalize(run, guild, delivered.pages, fetched, opts); err != nil {
+	if err := r.finalize(ctx, guild, run.ChannelID, run, delivered.pages, fetched, opts); err != nil {
 		errs = append(errs, err)
 	}
 
 	// Repost notices are extra: if one fails, log it and carry on.
-	_ = r.notifyReposts(guild, run, allReposts, fetched.matched)
+	_ = r.notifyReposts(ctx, guild, run, allReposts, fetched.matched)
 
 	sent := pagesToInfos(delivered.pages)
 
-	if group, ok := user.FindGroup(run.ChannelID.String()); user.Crosspost && ok {
-		cross, err := r.Crosspost(ctx, run, run.AuthorID, group)
-		if err != nil {
-			errs = append(errs, err)
-		}
+	if fetched.matched > 0 {
+		if group, ok := user.FindGroup(run.ChannelID.String()); user.Crosspost && ok {
+			cross, err := r.Crosspost(ctx, run, run.AuthorID, group)
+			if err != nil {
+				errs = append(errs, err)
+			}
 
-		sent = append(sent, cross...)
+			sent = append(sent, cross...)
+		}
 	}
 
 	return sent, errors.Join(errs...)
@@ -166,7 +172,7 @@ func (r *Poster) Crosspost(ctx context.Context, run Post, userID snowflake.ID, g
 		return slices.Contains(run.ExcludedChannels, channelID) || (group.IsPair && channelID == run.ChannelID)
 	})
 
-	sourceNSFW := r.deps.Sender.ChannelNSFW(run.ChannelID)
+	sourceNSFW := r.deps.Sender.ChannelNSFW(ctx, run.ChannelID)
 	slots := make([]crossSlot, len(children))
 
 	g, ctx := errgroup.WithContext(ctx)

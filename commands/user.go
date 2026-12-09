@@ -1090,15 +1090,19 @@ func authorizeCrosspostChannel(ctx *gumi.Context, b *bot.Bot, ch discord.Channel
 }
 
 func canMemberPost(ctx *gumi.Context, b *bot.Bot, channelID snowflake.ID) bool {
-	if b != nil && b.Sender != nil {
-		return b.Sender.CanMemberPost(channelID, ctx.AuthorID())
-	}
-
-	if ctx == nil || ctx.Client == nil {
+	if ctx == nil {
 		return false
 	}
 
-	return sender.NewDiscordSender(ctx.Context(), ctx.Client, nil).CanMemberPost(channelID, ctx.AuthorID())
+	if b != nil && b.Sender != nil {
+		return b.Sender.CanMemberPost(ctx.Context(), channelID, ctx.AuthorID())
+	}
+
+	if ctx.Client == nil {
+		return false
+	}
+
+	return sender.NewDiscordSender(ctx.Context(), ctx.Client, nil).CanMemberPost(ctx.Context(), channelID, ctx.AuthorID())
 }
 
 func initUser(b *bot.Bot, ctx *gumi.Context) (*store.User, error) {

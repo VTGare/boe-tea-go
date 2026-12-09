@@ -142,7 +142,7 @@ func recordMessageID(cand recordCandidate, run Post, opts runOpts, delivered del
 	return 0
 }
 
-func (r *Poster) notifyReposts(guild *store.Guild, run Post, hits []repostHit, matched int) error {
+func (r *Poster) notifyReposts(ctx context.Context, guild *store.Guild, run Post, hits []repostHit, matched int) error {
 	if len(hits) == 0 {
 		return nil
 	}
@@ -157,13 +157,13 @@ func (r *Poster) notifyReposts(guild *store.Guild, run Post, hits []repostHit, m
 	deleted := false
 
 	if guild.Repost.Mode == store.RepostStrict && !run.IsInteraction && matched == len(hits) {
-		perm, err := r.deps.Sender.HasChannelPerms(run.GuildID, run.ChannelID, discord.PermissionManageMessages)
+		perm, err := r.deps.Sender.HasChannelPerms(ctx, run.GuildID, run.ChannelID, discord.PermissionManageMessages)
 		if err != nil {
 			log.With("error", err).Warn("failed to check delete message perms")
 		}
 
 		if perm {
-			if err := r.deps.Sender.DeleteMessage(run.ChannelID, run.MessageID); err != nil {
+			if err := r.deps.Sender.DeleteMessage(ctx, run.ChannelID, run.MessageID); err != nil {
 				log.With("message_id", run.MessageID, "error", err).Warn("failed to delete original repost message")
 
 				errs = append(errs, fmt.Errorf("failed to delete original repost message: %w", err))
@@ -193,7 +193,7 @@ func (r *Poster) notifyReposts(guild *store.Guild, run Post, hits []repostHit, m
 		}
 	}
 
-	repostMsg, err := r.deps.Sender.SendComplex(run.ChannelID, msg)
+	repostMsg, err := r.deps.Sender.SendComplex(ctx, run.ChannelID, msg)
 	if err != nil {
 		if errors.Is(err, sender.ErrSkipped) {
 			return errors.Join(errs...)

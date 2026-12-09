@@ -246,14 +246,14 @@ var _ = Describe("Posting", func() {
 	})
 
 	It("deletes reposts in strict mode", func() {
-		perm, err := h.sender.HasChannelPerms(h.cfg.guildID, h.cfg.channelID, discord.PermissionManageMessages)
+		ctx := context.Background()
+		perm, err := h.sender.HasChannelPerms(ctx, h.cfg.guildID, h.cfg.channelID, discord.PermissionManageMessages)
 		Expect(err).NotTo(HaveOccurred())
 
 		if !perm {
 			Skip("bot lacks manage-messages in the test guild")
 		}
 
-		ctx := context.Background()
 		Expect(h.ensureGuild(ctx, func(g *store.Guild) {
 			baselineGuild(g)
 			g.Repost.Mode = store.RepostStrict
@@ -290,7 +290,7 @@ var _ = Describe("Posting", func() {
 	})
 
 	It("sends videos as attachments", func() {
-		ok, err := h.sender.HasChannelPerms(h.cfg.guildID, h.cfg.channelID,
+		ok, err := h.sender.HasChannelPerms(context.Background(), h.cfg.guildID, h.cfg.channelID,
 			sender.SendPermissions|discord.PermissionAttachFiles)
 		Expect(err).NotTo(HaveOccurred())
 
