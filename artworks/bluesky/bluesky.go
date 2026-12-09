@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,9 +14,12 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 )
 
+const defaultBaseURL = "https://public.api.bsky.app"
+
 type Bluesky struct {
-	regex  *regexp.Regexp
-	client *http.Client
+	regex   *regexp.Regexp
+	client  *http.Client
+	baseURL string
 }
 
 type Response struct {
@@ -85,8 +89,11 @@ type Artwork struct {
 
 func New() *Bluesky {
 	return &Bluesky{
-		regex:  regexp.MustCompile(`(?i)https://(?:www\.)?bsky\.app/profile/(\w.+)/post/([\w\-]+)`),
-		client: http.DefaultClient,
+		// Handles and DIDs (including did:web host:port using %3A) never contain
+		// query, fragment, whitespace, or path characters.
+		regex:   regexp.MustCompile(`(?i)^https://(?:www\.)?bsky\.app/profile/([A-Za-z0-9](?:[A-Za-z0-9._:-]|%3A)*)/post/([A-Za-z0-9_-]+)(?:[/?#]|$)`),
+		client:  http.DefaultClient,
+		baseURL: defaultBaseURL,
 	}
 }
 
@@ -94,12 +101,36 @@ func (*Bluesky) Info() artworks.Info {
 	return artworks.Info{Key: "bluesky", Label: "Bluesky"}
 }
 
+func splitID(id string) (string, string, bool) {
+	idx := strings.LastIndex(id, ":")
+	if idx <= 0 || idx == len(id)-1 {
+		return "", "", false
+	}
+
+	return id[:idx], id[idx+1:], true
+}
+
+func (b *Bluesky) threadURL(did, key string) string {
+	base := b.baseURL
+	if base == "" {
+		base = defaultBaseURL
+	}
+
+	params := make(url.Values, 2)
+	params.Set("uri", fmt.Sprintf("at://%s/app.bsky.feed.post/%s", did, key))
+	params.Set("depth", "0")
+
+	return base + "/xrpc/app.bsky.feed.getPostThread?" + params.Encode()
+}
+
 func (b *Bluesky) Find(id string) (artworks.Artwork, error) {
 	return artworks.WrapError(b, func() (artworks.Artwork, error) {
-		did, key, _ := strings.Cut(id, ":")
-		atURI := fmt.Sprintf("at://%v/app.bsky.feed.post/%v", did, key)
+		did, key, ok := splitID(id)
+		if !ok {
+			return nil, artworks.ErrArtworkNotFound
+		}
 
-		resp, err := b.client.Get("https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=" + atURI + "&depth=0")
+		resp, err := b.client.Get(b.threadURL(did, key))
 		if err != nil {
 			return nil, fmt.Errorf("http get: %w", err)
 		}
@@ -168,9 +199,9 @@ func (b *Bluesky) Find(id string) (artworks.Artwork, error) {
 	})
 }
 
-func (b *Bluesky) Match(url string) (string, bool) {
-	res := b.regex.FindStringSubmatch(url)
-	if res == nil {
+func (b *Bluesky) Match(rawURL string) (string, bool) {
+	res := b.regex.FindStringSubmatch(rawURL)
+	if res == nil || strings.Contains(res[1], "..") {
 		return "", false
 	}
 

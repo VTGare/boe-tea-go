@@ -170,11 +170,7 @@ func main() {
 		Fallback:       handlers.OnMessage(b),
 		ErrorHandler:   handlers.OnError(b),
 		AllowedMentions: &discord.AllowedMentions{
-			Parse: []discord.AllowedMentionType{
-				discord.AllowedMentionTypeEveryone,
-				discord.AllowedMentionTypeRoles,
-				discord.AllowedMentionTypeUsers,
-			},
+			Parse: []discord.AllowedMentionType{},
 		},
 		DevGuildID: devGuildID,
 	})

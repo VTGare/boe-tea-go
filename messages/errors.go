@@ -119,3 +119,15 @@ func ErrSkipIndexSyntax(str string) error {
 		),
 	)
 }
+
+func ErrSkipIndexLimit(limit int) error {
+	return newUserError(fmt.Sprintf("Too many image indices specified. The maximum is %d.", limit))
+}
+
+func ErrNSFWOnly() error {
+	return newUserError("Bonk! You can only view NSFW bookmarks in an NSFW channel or DM.")
+}
+
+func ErrMemeInputTooLong(limit int) error {
+	return newUserError(fmt.Sprintf("Input is too long. Please keep each name under %d characters.", limit))
+}

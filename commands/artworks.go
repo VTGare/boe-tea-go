@@ -196,8 +196,11 @@ func parseArtworkArgument(arg string) (int, string, bool) {
 	return 0, "", false
 }
 
+const maxSkipIndices = 1000
+
 func parseSkipIndices(raw string) (map[int]struct{}, error) {
 	indices := make(map[int]struct{})
+	total := 0
 
 	// Commas are allowed as separators too, e.g. "1, 3-5".
 	for arg := range strings.FieldsSeq(strings.ReplaceAll(raw, ",", " ")) {
@@ -205,13 +208,29 @@ func parseSkipIndices(raw string) (map[int]struct{}, error) {
 		if err != nil {
 			ran, err := dgoutils.NewRange(arg)
 			if err != nil {
+				if errors.Is(err, dgoutils.ErrRangeTooLarge) {
+					return nil, messages.ErrSkipIndexLimit(maxSkipIndices)
+				}
+
 				return nil, messages.ErrSkipIndexSyntax(arg)
 			}
+
+			remaining := maxSkipIndices - total
+			if remaining <= 0 || uint64(ran.High)-uint64(ran.Low) >= uint64(remaining) {
+				return nil, messages.ErrSkipIndexLimit(maxSkipIndices)
+			}
+
+			total += ran.High - ran.Low + 1
 
 			for _, index := range ran.Array() {
 				indices[index] = struct{}{}
 			}
 		} else {
+			total++
+			if total > maxSkipIndices {
+				return nil, messages.ErrSkipIndexLimit(maxSkipIndices)
+			}
+
 			indices[index] = struct{}{}
 		}
 	}
@@ -303,8 +322,8 @@ func parseDuring(raw string) time.Duration {
 	}
 }
 
-func warningEmbed(ch discord.Channel) []discord.Embed {
-	if ch, ok := ch.(discord.GuildMessageChannel); ok && ch.NSFW() {
+func warningEmbed(ctx *gumi.Context, ch discord.Channel) []discord.Embed {
+	if isNSFWChannel(ctx, ch) {
 		return nil
 	}
 
@@ -342,7 +361,7 @@ func leaderboard(b *bot.Bot) gumi.Handler {
 			return messages.ErrChannelNotFound(err, ctx.ChannelID().String())
 		}
 
-		artworkEmbeds := warningEmbed(ch)
+		artworkEmbeds := warningEmbed(ctx, ch)
 		for ind, artwork := range found {
 			if artwork == nil {
 				continue
@@ -402,7 +421,7 @@ func search(b *bot.Bot) gumi.Handler {
 			return messages.ErrChannelNotFound(err, ctx.ChannelID().String())
 		}
 
-		artworkEmbeds := warningEmbed(ch)
+		artworkEmbeds := warningEmbed(ctx, ch)
 		for ind, artwork := range found {
 			if artwork == nil {
 				continue

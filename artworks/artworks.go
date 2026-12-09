@@ -1,7 +1,6 @@
 package artworks
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
@@ -74,26 +73,37 @@ type Rendered struct {
 	AIGenerated     bool
 }
 
+var markdownEscaper = strings.NewReplacer(
+	".", `\.`,
+	"-", `\-`,
+	"_", `\_`,
+	"|", `\|`,
+	"#", `\#`,
+	"~", `\~`,
+	"<", `\<`,
+	">", `\>`,
+	"*", `\*`,
+)
+
 func EscapeMarkdown(content string) string {
-	replaced := xurls.Strict().ReplaceAllString(content, "%s")
-	contents := strings.Split(replaced, "\n")
-
-	for i, line := range contents {
-		newLine := line
-		for _, ch := range ".-_|#~<>*" {
-			str := string(ch)
-			newLine = strings.ReplaceAll(newLine, str, "\\"+str)
-		}
-		contents[i] = newLine
+	matches := xurls.Strict().FindAllStringIndex(content, -1)
+	if len(matches) == 0 {
+		return markdownEscaper.Replace(content)
 	}
 
-	urls := xurls.Strict().FindAllString(content, -1)
-	var anyUrls []any
-	for _, url := range urls {
-		anyUrls = append(anyUrls, url)
+	var b strings.Builder
+	b.Grow(len(content))
+
+	last := 0
+	for _, m := range matches {
+		_, _ = markdownEscaper.WriteString(&b, content[last:m[0]])
+		b.WriteString(content[m[0]:m[1]])
+		last = m[1]
 	}
 
-	return fmt.Sprintf(strings.Join(contents, "\n"), anyUrls...)
+	_, _ = markdownEscaper.WriteString(&b, content[last:])
+
+	return b.String()
 }
 
 func IsAIGenerated(contents ...string) bool {

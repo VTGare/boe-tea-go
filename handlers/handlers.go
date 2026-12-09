@@ -446,7 +446,7 @@ func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
 			if user, _ := b.Store.User(ctx, r.UserID.String()); user != nil {
 				if group, ok := user.FindGroup(r.ChannelID.String()); ok {
 					sent, err := p.Crosspost(ctx, run, r.UserID, group)
-					post.CacheResult(b.EmbedCache, r.UserID, r.ChannelID, r.MessageID, sent)
+					post.CacheCrossposts(b.EmbedCache, r.UserID, sent)
 
 					if err != nil {
 						return err

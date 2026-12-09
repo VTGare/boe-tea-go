@@ -13,9 +13,12 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 )
 
+const MaxRangeSpan = 1000
+
 var (
-	ErrNotRange    = errors.New("not range")
-	ErrRangeSyntax = errors.New("range low is higher than range high")
+	ErrNotRange      = errors.New("not range")
+	ErrRangeSyntax   = errors.New("range low is higher than range high")
+	ErrRangeTooLarge = errors.New("range is too large")
 )
 
 // TrimmerRaw trims <> in case someone wraps the link in it, and characters '!', '@', '#', and '&' for channels and user mentions.
@@ -34,21 +37,23 @@ func NewRange(s string) (*Range, error) {
 		return nil, ErrNotRange
 	}
 
-	lowStr := before
-	highStr := after
-
-	low, err := strconv.Atoi(lowStr)
+	low, err := strconv.Atoi(before)
 	if err != nil {
 		return nil, err
 	}
 
-	high, err := strconv.Atoi(highStr)
+	high, err := strconv.Atoi(after)
 	if err != nil {
 		return nil, err
 	}
 
 	if low > high {
 		return nil, ErrRangeSyntax
+	}
+
+	// Unsigned subtraction avoids signed overflow when low and high sit near int limits.
+	if uint64(high)-uint64(low) >= MaxRangeSpan {
+		return nil, ErrRangeTooLarge
 	}
 
 	return &Range{
@@ -58,20 +63,36 @@ func NewRange(s string) (*Range, error) {
 }
 
 func (r *Range) Array() []int {
-	arr := make([]int, 0)
-	for i := r.Low; i <= r.High; i++ {
-		arr = append(arr, i)
+	n := r.count()
+	arr := make([]int, 0, n)
+	for i := range n {
+		arr = append(arr, r.Low+i)
 	}
 
 	return arr
 }
 
 func (r *Range) Map() map[int]struct{} {
-	m := make(map[int]struct{})
-	for i := r.Low; i <= r.High; i++ {
-		m[i] = struct{}{}
+	n := r.count()
+	m := make(map[int]struct{}, n)
+	for i := range n {
+		m[r.Low+i] = struct{}{}
 	}
+
 	return m
+}
+
+func (r *Range) count() int {
+	if r == nil || r.Low > r.High {
+		return 0
+	}
+
+	diff := uint64(r.High) - uint64(r.Low)
+	if diff >= MaxRangeSpan {
+		return MaxRangeSpan
+	}
+
+	return int(diff) + 1
 }
 
 // IDString formats a Discord ID the way the store keeps it, with "" for

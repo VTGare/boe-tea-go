@@ -682,7 +682,8 @@ func bookmarks(b *bot.Bot) gumi.Handler {
 			return err
 		}
 
-		if gc, ok := ch.(discord.GuildMessageChannel); (ok && gc.NSFW()) || ch.Type() == discord.ChannelTypeDM {
+		allowNSFW := ch.Type() == discord.ChannelTypeDM || isNSFWChannel(ctx, ch)
+		if allowNSFW {
 			mode = store.BookmarkFilterAll
 		}
 
@@ -696,10 +697,18 @@ func bookmarks(b *bot.Bot) gumi.Handler {
 
 		switch ctx.Options.String("mode") {
 		case "all":
+			if !allowNSFW {
+				return messages.ErrNSFWOnly()
+			}
+
 			mode = store.BookmarkFilterAll
 		case "sfw":
 			mode = store.BookmarkFilterSafe
 		case "nsfw":
+			if !allowNSFW {
+				return messages.ErrNSFWOnly()
+			}
+
 			mode = store.BookmarkFilterUnsafe
 		}
 

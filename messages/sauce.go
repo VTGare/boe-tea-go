@@ -42,3 +42,7 @@ func SauceError(err error) error {
 	msg := fmt.Sprintf("SauceNAO returned an error. Please report it to the developer using with `bt!feedback command`.\n```\n%v\n```", err)
 	return newUserError(msg, err)
 }
+
+func SauceAccessDenied() error {
+	return newUserError("You can only look up messages from channels you have access to in this server.")
+}

@@ -204,6 +204,15 @@ func CacheResult(ec *cache.EmbedCache, authorID, channelID, messageID snowflake.
 	}
 
 	ec.Set(authorID.String(), channelID.String(), messageID.String(), true, sent...)
+	CacheCrossposts(ec, authorID, sent)
+}
+
+// CacheCrossposts records crossposted messages under authorID without
+// overwriting the triggering message's cache entry.
+func CacheCrossposts(ec *cache.EmbedCache, authorID snowflake.ID, sent []*cache.MessageInfo) {
+	if ec == nil || len(sent) == 0 {
+		return
+	}
 
 	for _, msg := range sent {
 		if msg == nil {

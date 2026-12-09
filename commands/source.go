@@ -23,9 +23,11 @@ import (
 
 var (
 	imageRegex      = regexp.MustCompile(`(?i)^https?://(?:[a-z0-9\-]+\.)+[a-z]{2,6}(?:/[^/#?]+)+\.(?:jpe?g|gif|png|webp)`)
-	messageRefRegex = regexp.MustCompile(`(?i)http(?:s)?:\/\/(?:www\.)?discord(?:app)?.com\/channels\/\d+\/(\d+)\/(\d+)`)
+	messageRefRegex = regexp.MustCompile(`(?i)https?://(?:(?:www|ptb|canary)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)`)
 	pximgRegex      = regexp.MustCompile(`(?i)https?://i\.pximg\.net/.+?/(\d+)(?:_p\d+)?(?:\.[a-z]+)?(?:$|[?#])`)
 )
+
+const sauceRequiredPerms = discord.PermissionViewChannel | discord.PermissionReadMessageHistory
 
 func sourceGroup(b *bot.Bot) []*gumi.Command {
 	return []*gumi.Command{
@@ -75,8 +77,12 @@ func sauce(b *bot.Bot) gumi.Handler {
 		}
 
 		if ctx.TargetMessage != nil {
-			url, ok := findImage(ctx.Client, ctx.TargetMessage, nil)
-			if !ok {
+			url, err := findImage(ctx, ctx.TargetMessage, nil)
+			if err != nil {
+				return err
+			}
+
+			if url == "" {
 				return messages.SauceNoImage()
 			}
 
@@ -86,7 +92,6 @@ func sauce(b *bot.Bot) gumi.Handler {
 		var (
 			imageURL string
 			url      string
-			ok       bool
 		)
 
 		if att := ctx.Options.Attachment("image"); att != nil {
@@ -97,18 +102,27 @@ func sauce(b *bot.Bot) gumi.Handler {
 
 		switch {
 		case imageURL != "":
-			url, ok = imageURL, true
+			url = imageURL
 		case ctx.IsMessage():
-			url, ok = findImage(ctx.Client, ctx.Message, strings.Fields(query))
+			var err error
+			url, err = findImage(ctx, ctx.Message, strings.Fields(query))
+			if err != nil {
+				return err
+			}
 		case query != "":
 			if imageRegex.MatchString(query) {
-				url, ok = query, true
-			} else if ref, err := findImageMessageReference(ctx.Client, query); err == nil && ref != "" {
-				url, ok = ref, true
+				url = query
+			} else if ref, err := findImageMessageReference(ctx, query); err != nil {
+				var userErr *messages.UserErr
+				if errors.As(err, &userErr) {
+					return err
+				}
+			} else {
+				url = ref
 			}
 		}
 
-		if !ok {
+		if url == "" {
 			return messages.SauceNoImage()
 		}
 
@@ -239,46 +253,76 @@ func pixivArtworkURL(raw string) (string, bool) {
 	return fmt.Sprintf("https://pixiv.net/artworks/%s", matches[1]), true
 }
 
-func findImage(c *disgobot.Client, m *discord.Message, args []string) (string, bool) {
+func findImage(ctx *gumi.Context, m *discord.Message, args []string) (string, error) {
 	if len(args) > 0 {
 		if imageRegex.MatchString(args[0]) {
-			return args[0], true
-		} else if url, err := findImageMessageReference(c, args[0]); err == nil && url != "" {
-			return url, true
+			return args[0], nil
 		}
-	}
 
-	if len(m.Attachments) > 0 {
-		url := m.Attachments[0].URL
-		if imageRegex.MatchString(url) {
-			return url, true
-		}
-	}
-
-	if ref := m.MessageReference; ref != nil && ref.ChannelID != nil && ref.MessageID != nil {
-		if url, err := findImageInMessage(c, *ref.ChannelID, *ref.MessageID); err == nil && url != "" {
-			return url, true
-		}
-	}
-
-	if len(m.Embeds) > 0 {
-		if m.Embeds[0].Image != nil {
-			url := m.Embeds[0].Image.URL
-			if imageRegex.MatchString(url) {
-				return url, true
+		ref, err := findImageMessageReference(ctx, args[0])
+		if err != nil {
+			var userErr *messages.UserErr
+			if errors.As(err, &userErr) {
+				return "", err
 			}
+		} else if ref != "" {
+			return ref, nil
 		}
 	}
 
-	messages, err := c.Rest.GetMessages(m.ChannelID, 0, m.ID, 0, 5)
-	if err != nil {
-		return "", false
-	}
-	if recent := findImageMessages(messages); recent != "" {
-		return recent, true
+	if url := findDirectMessageImage(m); url != "" {
+		return url, nil
 	}
 
-	return "", false
+	if url := findReferencedMessageImage(ctx, m); url != "" {
+		return url, nil
+	}
+
+	msgs, err := ctx.Client.Rest.GetMessages(m.ChannelID, 0, m.ID, 0, 5)
+	if err != nil {
+		return "", nil
+	}
+
+	return findImageMessages(msgs), nil
+}
+
+func findDirectMessageImage(m *discord.Message) string {
+	if len(m.Attachments) > 0 {
+		if url := m.Attachments[0].URL; imageRegex.MatchString(url) {
+			return url
+		}
+	}
+
+	if len(m.Embeds) > 0 && m.Embeds[0].Image != nil {
+		if url := m.Embeds[0].Image.URL; imageRegex.MatchString(url) {
+			return url
+		}
+	}
+
+	return ""
+}
+
+func findReferencedMessageImage(ctx *gumi.Context, m *discord.Message) string {
+	ref := m.MessageReference
+	if ref == nil || ref.ChannelID == nil || ref.MessageID == nil {
+		return ""
+	}
+
+	allowed := *ref.ChannelID == m.ChannelID && (ref.GuildID == nil || *ref.GuildID == ctx.GuildID())
+	if !allowed && ref.GuildID != nil {
+		allowed = authorizeMessageAccess(ctx, *ref.GuildID, *ref.ChannelID) == nil
+	}
+
+	if !allowed {
+		return ""
+	}
+
+	url, err := findImageInMessage(ctx.Client, *ref.ChannelID, *ref.MessageID)
+	if err != nil {
+		return ""
+	}
+
+	return url
 }
 
 func findImageMessages(messages []discord.Message) string {
@@ -299,12 +343,138 @@ func findImageMessages(messages []discord.Message) string {
 	return ""
 }
 
-func findImageMessageReference(c *disgobot.Client, arg string) (string, error) {
-	if matches := messageRefRegex.FindStringSubmatch(arg); matches != nil {
-		return findImageInMessage(c, dgoutils.ParseID(matches[1]), dgoutils.ParseID(matches[2]))
+func findImageMessageReference(ctx *gumi.Context, arg string) (string, error) {
+	matches := messageRefRegex.FindStringSubmatch(arg)
+	if matches == nil {
+		return "", nil
 	}
 
-	return "", nil
+	linkGuildID := dgoutils.ParseID(matches[1])
+	linkChannelID := dgoutils.ParseID(matches[2])
+	linkMessageID := dgoutils.ParseID(matches[3])
+	if linkGuildID == 0 || linkChannelID == 0 || linkMessageID == 0 {
+		return "", messages.SauceAccessDenied()
+	}
+
+	if err := authorizeMessageAccess(ctx, linkGuildID, linkChannelID); err != nil {
+		return "", err
+	}
+
+	return findImageInMessage(ctx.Client, linkChannelID, linkMessageID)
+}
+
+func authorizeMessageAccess(ctx *gumi.Context, linkGuildID, linkChannelID snowflake.ID) error {
+	if ctx == nil || ctx.Client == nil || ctx.Client.Caches == nil {
+		return messages.SauceAccessDenied()
+	}
+
+	if ctx.GuildID() == 0 || ctx.GuildID() != linkGuildID {
+		return messages.SauceAccessDenied()
+	}
+
+	ch, err := fetchChannel(ctx.Client, linkChannelID)
+	if err != nil {
+		return messages.SauceAccessDenied()
+	}
+
+	targetCh, ok := ch.(discord.GuildChannel)
+	if !ok || targetCh.GuildID() != linkGuildID {
+		return messages.SauceAccessDenied()
+	}
+
+	permCh := targetCh
+	var privateThread *discord.GuildThread
+	if th, ok := targetCh.(discord.GuildThread); ok {
+		parentID := th.ParentID()
+		if parentID == nil {
+			return messages.SauceAccessDenied()
+		}
+
+		parent, err := fetchChannel(ctx.Client, *parentID)
+		if err != nil {
+			return messages.SauceAccessDenied()
+		}
+
+		parentGuildCh, ok := parent.(discord.GuildChannel)
+		if !ok || parentGuildCh.GuildID() != linkGuildID {
+			return messages.SauceAccessDenied()
+		}
+
+		permCh = parentGuildCh
+		if th.Type() == discord.ChannelTypeGuildPrivateThread {
+			privateThread = &th
+		}
+	}
+
+	member, err := resolveMember(ctx, linkGuildID)
+	if err != nil {
+		return messages.SauceAccessDenied()
+	}
+
+	perms := ctx.Client.Caches.MemberPermissionsInChannel(permCh, member)
+	if !perms.Has(sauceRequiredPerms) {
+		return messages.SauceAccessDenied()
+	}
+
+	if privateThread != nil && !perms.Has(discord.PermissionManageThreads) {
+		if !isThreadMember(ctx.Client, privateThread.ID(), member.User.ID) {
+			return messages.SauceAccessDenied()
+		}
+	}
+
+	return nil
+}
+
+func resolveMember(ctx *gumi.Context, guildID snowflake.ID) (discord.Member, error) {
+	if m := ctx.Member(); m != nil {
+		member := *m
+		if member.GuildID == 0 {
+			member.GuildID = guildID
+		}
+
+		if member.User.ID == 0 {
+			member.User.ID = ctx.AuthorID()
+		}
+
+		return member, nil
+	}
+
+	authorID := ctx.AuthorID()
+	if authorID == 0 || ctx.Client.Rest == nil {
+		return discord.Member{}, errors.New("missing author or rest client")
+	}
+
+	m, err := ctx.Client.Rest.GetMember(guildID, authorID)
+	if err != nil || m == nil {
+		return discord.Member{}, errors.New("member lookup failed")
+	}
+
+	member := *m
+	if member.GuildID == 0 {
+		member.GuildID = guildID
+	}
+
+	if member.User.ID == 0 {
+		member.User.ID = authorID
+	}
+
+	return member, nil
+}
+
+func isThreadMember(c *disgobot.Client, threadID, userID snowflake.ID) bool {
+	if c.Caches != nil {
+		if _, ok := c.Caches.ThreadMember(threadID, userID); ok {
+			return true
+		}
+	}
+
+	if c.Rest == nil {
+		return false
+	}
+
+	_, err := c.Rest.GetThreadMember(threadID, userID, false)
+
+	return err == nil
 }
 
 func findImageInMessage(c *disgobot.Client, channelID, messageID snowflake.ID) (string, error) {

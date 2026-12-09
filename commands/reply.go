@@ -1,10 +1,14 @@
 package commands
 
 import (
+	"errors"
+
 	"github.com/VTGare/boe-tea-go/bot"
 	"github.com/VTGare/boe-tea-go/internal/widget"
 	"github.com/VTGare/gumi/v2"
+	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/snowflake/v2"
 )
 
 // serveWidget sends the first page and serves button clicks until the
@@ -67,4 +71,55 @@ func runMessage(ctx *gumi.Context) *discord.Message {
 	}
 
 	return msg
+}
+
+func fetchChannel(c *disgobot.Client, id snowflake.ID) (discord.Channel, error) {
+	if c == nil {
+		return nil, errors.New("missing discord client")
+	}
+
+	if c.Caches != nil {
+		if ch, ok := c.Caches.Channel(id); ok {
+			return ch, nil
+		}
+	}
+
+	if c.Rest == nil {
+		return nil, errors.New("missing discord rest client")
+	}
+
+	return c.Rest.GetChannel(id)
+}
+
+// isNSFWChannel reports whether ch is marked NSFW. Threads inherit the
+// flag from their parent channel because Discord omits it on threads.
+func isNSFWChannel(ctx *gumi.Context, ch discord.Channel) bool {
+	if th, ok := ch.(discord.GuildThread); ok {
+		parentID := th.ParentID()
+		if parentID == nil || ctx == nil {
+			return false
+		}
+
+		parent, err := fetchChannel(ctx.Client, *parentID)
+		if err != nil {
+			return false
+		}
+
+		ch = parent
+	}
+
+	switch c := ch.(type) {
+	case discord.GuildMessageChannel:
+		return c.NSFW()
+	case discord.GuildForumChannel:
+		return c.NSFW
+	case *discord.GuildForumChannel:
+		return c.NSFW
+	case discord.GuildMediaChannel:
+		return c.NSFW
+	case *discord.GuildMediaChannel:
+		return c.NSFW
+	default:
+		return false
+	}
 }

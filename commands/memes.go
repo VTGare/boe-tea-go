@@ -5,13 +5,26 @@ import (
 	"math/rand"
 	"text/template"
 	"time"
+	"unicode/utf8"
 
 	"github.com/VTGare/boe-tea-go/bot"
 	"github.com/VTGare/boe-tea-go/internal/arrays"
 	"github.com/VTGare/boe-tea-go/internal/embeds"
+	"github.com/VTGare/boe-tea-go/messages"
 	"github.com/VTGare/gumi/v2"
+	"github.com/disgoorg/disgo/discord"
 	"github.com/julien040/go-ternary"
 )
+
+const (
+	maxNuggetsNameLen = 64
+	maxWhoisNameLen   = 100
+	maxMessageLen     = 2000
+)
+
+var noMentions = &discord.AllowedMentions{
+	Parse: []discord.AllowedMentionType{},
+}
 
 var (
 	nuggetsTemplatePart1 = template.Must(template.New("nuggets").Parse(
@@ -62,8 +75,8 @@ func memesGroup(b *bot.Bot) []*gumi.Command {
 			Category:    "Memes",
 			Description: "Create ships by feeding nuggets.",
 			Options: []*gumi.Option{
-				gumi.String("person1", "First person").Require(),
-				gumi.String("person2", "Second person").Require(),
+				gumi.String("person1", "First person").Require().WithLength(1, maxNuggetsNameLen),
+				gumi.String("person2", "Second person").Require().WithLength(1, maxNuggetsNameLen),
 			},
 			Examples: []string{"nuggets 2B 9S"},
 			Handler:  nuggets(b),
@@ -73,7 +86,7 @@ func memesGroup(b *bot.Bot) []*gumi.Command {
 			Category:    "Memes",
 			Description: "Who is Faker?",
 			Options: []*gumi.Option{
-				gumi.String("person", "Person to identify").Require(),
+				gumi.String("person", "Person to identify").Require().WithLength(1, maxWhoisNameLen),
 			},
 			Examples: []string{"whois Faker"},
 			Handler:  whoIs(b),
@@ -132,32 +145,57 @@ func borgar(*bot.Bot) gumi.Handler {
 
 func nuggets(*bot.Bot) gumi.Handler {
 	return func(ctx *gumi.Context) error {
+		p1 := ctx.Options.String("person1")
+		p2 := ctx.Options.String("person2")
+		if utf8.RuneCountInString(p1) > maxNuggetsNameLen || utf8.RuneCountInString(p2) > maxNuggetsNameLen {
+			return messages.ErrMemeInputTooLong(maxNuggetsNameLen)
+		}
+
 		n := &struct {
 			Amelia string
 			Ryo    string
-		}{Amelia: ctx.Options.String("person2"), Ryo: ctx.Options.String("person1")}
+		}{Amelia: p2, Ryo: p1}
 
 		buf := new(bytes.Buffer)
 		if err := nuggetsTemplatePart1.Execute(buf, n); err != nil {
 			return err
 		}
 
-		return ctx.Reply(gumi.Text(buf.String()))
+		if utf8.RuneCountInString(buf.String()) > maxMessageLen {
+			return messages.ErrMemeInputTooLong(maxNuggetsNameLen)
+		}
+
+		resp := gumi.Text(buf.String())
+		resp.AllowedMentions = noMentions
+
+		return ctx.Reply(resp)
 	}
 }
 
 func whoIs(*bot.Bot) gumi.Handler {
 	return func(ctx *gumi.Context) error {
+		person := ctx.Options.String("person")
+		if utf8.RuneCountInString(person) > maxWhoisNameLen {
+			return messages.ErrMemeInputTooLong(maxWhoisNameLen)
+		}
+
 		n := &struct {
 			Faker string
-		}{Faker: ctx.Options.String("person")}
+		}{Faker: person}
 
 		buf := new(bytes.Buffer)
 		if err := whoisTemplate.Execute(buf, n); err != nil {
 			return err
 		}
 
-		return ctx.Reply(gumi.Text(buf.String()))
+		if utf8.RuneCountInString(buf.String()) > maxMessageLen {
+			return messages.ErrMemeInputTooLong(maxWhoisNameLen)
+		}
+
+		resp := gumi.Text(buf.String())
+		resp.AllowedMentions = noMentions
+
+		return ctx.Reply(resp)
 	}
 }
 

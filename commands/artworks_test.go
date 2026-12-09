@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"github.com/VTGare/boe-tea-go/messages"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -28,4 +30,24 @@ var _ = Describe("parseSkipIndices", func() {
 		_, err := parseSkipIndices("1, x")
 		Expect(err).To(HaveOccurred())
 	})
+
+	It("accepts a range up to the cap", func() {
+		got, err := parseSkipIndices("1-1000")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(HaveLen(1000))
+	})
+
+	DescribeTable("rejects ranges that exceed the total index cap",
+		func(raw string) {
+			_, err := parseSkipIndices(raw)
+			Expect(err).To(HaveOccurred())
+
+			var userErr *messages.UserErr
+			Expect(err).To(BeAssignableToTypeOf(userErr))
+		},
+		Entry("single range over cap", "1-1001"),
+		Entry("huge single range", "1-1000000000"),
+		Entry("chained ranges over cap", "1-500 501-1000 1001-1500"),
+		Entry("overlapping chained ranges over cap", "1-500 1-500 1-500"),
+	)
 })

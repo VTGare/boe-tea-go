@@ -11,7 +11,6 @@ import (
 	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/everpcpc/pixiv"
-	"github.com/julien040/go-ternary"
 )
 
 type Pixiv struct {
@@ -83,82 +82,79 @@ func (p *Pixiv) Find(id string) (artworks.Artwork, error) {
 			return nil, err
 		}
 
-		if illust.ID == 0 {
-			return nil, artworks.ErrArtworkNotFound
-		}
-
-		author := ternary.If(
-			illust.User != nil,
-			illust.User.Name,
-			"Unknown",
-		)
-
-		tags := make([]string, 0)
-		nsfw := false
-		for _, tag := range illust.Tags {
-			if tag.Name == "R-18" {
-				nsfw = true
-			}
-
-			tags = ternary.If(
-				tag.TranslatedName != "",
-				append(tags, tag.TranslatedName),
-				append(tags, tag.Name),
-			)
-		}
-
-		images := make([]*Image, 0, illust.PageCount)
-		if page := illust.MetaSinglePage; page != nil {
-			if page.OriginalImageURL != "" {
-				img := &Image{
-					Original: page.OriginalImageURL,
-					Preview:  illust.Images.Medium,
-				}
-
-				images = append(images, img)
-			}
-		}
-
-		for _, page := range illust.MetaPages {
-			img := &Image{
-				Original: page.Images.Original,
-				Preview:  page.Images.Large,
-			}
-
-			images = append(images, img)
-		}
-
-		artwork := &Artwork{
-			id:        id,
-			url:       "https://www.pixiv.net/en/artworks/" + id,
-			Title:     illust.Title,
-			Author:    author,
-			Tags:      tags,
-			Images:    images,
-			NSFW:      nsfw,
-			Type:      illust.Type,
-			Pages:     illust.PageCount,
-			Likes:     illust.TotalBookmarks,
-			CreatedAt: illust.CreateDate,
-
-			proxy: p.proxyHost,
-		}
-
-		if len(images) == 0 {
-			return nil, artworks.ErrArtworkNotFound
-		}
-
-		imgFile := path.Base(artwork.Images[0].Original)
-		if strings.Contains(imgFile, "limit") {
-			return nil, artworks.ErrRateLimited
-		}
-
-		if illust.IllustAIType == pixiv.IllustAITypeAIGenerated {
-			artwork.AIGenerated = true
-		}
-
-		return artwork, nil
+		return p.buildArtwork(id, illust)
 	})
+}
+
+func (p *Pixiv) buildArtwork(id string, illust *pixiv.Illust) (*Artwork, error) {
+	if illust == nil || illust.ID == 0 {
+		return nil, artworks.ErrArtworkNotFound
+	}
+
+	author := "Unknown"
+	if illust.User != nil {
+		author = illust.User.Name
+	}
+
+	tags := make([]string, 0, len(illust.Tags))
+	nsfw := false
+	for _, tag := range illust.Tags {
+		if tag.Name == "R-18" {
+			nsfw = true
+		}
+
+		if tag.TranslatedName != "" {
+			tags = append(tags, tag.TranslatedName)
+		} else {
+			tags = append(tags, tag.Name)
+		}
+	}
+
+	images := make([]*Image, 0, illust.PageCount)
+	if page := illust.MetaSinglePage; page != nil && page.OriginalImageURL != "" {
+		preview := ""
+		if illust.Images != nil {
+			preview = illust.Images.Medium
+		}
+
+		images = append(images, &Image{
+			Original: page.OriginalImageURL,
+			Preview:  preview,
+		})
+	}
+
+	for _, page := range illust.MetaPages {
+		images = append(images, &Image{
+			Original: page.Images.Original,
+			Preview:  page.Images.Large,
+		})
+	}
+
+	if len(images) == 0 {
+		return nil, artworks.ErrArtworkNotFound
+	}
+
+	imgFile := path.Base(images[0].Original)
+	if strings.Contains(imgFile, "limit") {
+		return nil, artworks.ErrRateLimited
+	}
+
+	return &Artwork{
+		id:          id,
+		url:         "https://www.pixiv.net/en/artworks/" + id,
+		Title:       illust.Title,
+		Author:      author,
+		Tags:        tags,
+		Images:      images,
+		NSFW:        nsfw,
+		AIGenerated: illust.IllustAIType == pixiv.IllustAITypeAIGenerated,
+		Type:        illust.Type,
+		Pages:       illust.PageCount,
+		Likes:       illust.TotalBookmarks,
+		CreatedAt:   illust.CreateDate,
+
+		proxy: p.proxyHost,
+	}, nil
 }
 
 func (*Pixiv) Info() artworks.Info {
