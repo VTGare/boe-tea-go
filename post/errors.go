@@ -50,7 +50,7 @@ func classify(err error) Kind {
 	}
 
 	var restErr *rest.Error
-	if errors.As(err, &restErr) && restErr.Response != nil {
+	if errors.As(err, &restErr) && restErr != nil && restErr.Response != nil {
 		switch restErr.Response.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return KindNoPerms

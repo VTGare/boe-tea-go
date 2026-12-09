@@ -18,6 +18,7 @@ import (
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -463,6 +464,68 @@ var _ = Describe("DiscordSender sends", func() {
 		Expect(errors.Is(err, context.Canceled)).To(BeTrue())
 		Expect(api.Requests()).To(BeEmpty())
 	})
+
+	It("returns errors without panicking when client or REST client is nil", func() {
+		for _, d := range []*DiscordSender{
+			NewDiscordSender(context.Background(), nil, nil),
+			NewDiscordSender(context.Background(), &bot.Client{}, nil),
+		} {
+			_, err := d.SendComplex(bg, gt.ChannelID, discord.MessageCreate{Content: "hello"})
+			Expect(err).To(HaveOccurred())
+
+			Expect(d.DeleteMessage(bg, gt.ChannelID, 1)).NotTo(Succeed())
+			Expect(d.AddReaction(bg, gt.ChannelID, 1, "💖")).NotTo(Succeed())
+
+			_, err = d.IsMember(bg, gt.GuildID, testUserID)
+			Expect(err).To(HaveOccurred())
+		}
+	})
+
+	It("cancels in-flight SendComplex and DeleteMessage on shutdown even with context.Background", func() {
+		assertShutdownCancels := func(call func(*DiscordSender) error) {
+			c := newTestClient()
+			started := make(chan struct{}, 1)
+			c.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				started <- struct{}{}
+				<-req.Context().Done()
+
+				return nil, req.Context().Err()
+			})
+
+			baseCtx, cancel := context.WithCancel(context.Background())
+			d := NewDiscordSender(baseCtx, c, nil)
+			d.backoff = time.Millisecond
+
+			done := make(chan error, 1)
+			go func() {
+				done <- call(d)
+			}()
+
+			Eventually(started, time.Second).Should(Receive())
+			cancel()
+
+			var err error
+			Eventually(done, time.Second).Should(Receive(&err))
+			Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+		}
+
+		assertShutdownCancels(func(d *DiscordSender) error {
+			_, err := d.SendComplex(context.Background(), gt.ChannelID, discord.MessageCreate{Content: "hello"})
+
+			return err
+		})
+
+		assertShutdownCancels(func(d *DiscordSender) error {
+			return d.DeleteMessage(context.Background(), gt.ChannelID, 1)
+		})
+	})
+
+	It("returns status code 0 for a typed-nil rest.Error", func() {
+		var typedNil *rest.Error
+
+		Expect(statusCode(typedNil)).To(Equal(0))
+		Expect(statusCode(fmt.Errorf("wrapped: %w", typedNil))).To(Equal(0))
+	})
 })
 
 var _ = Describe("DiscordSender spool cleanup", func() {
@@ -598,6 +661,11 @@ var _ = Describe("DiscordSender CanMemberPost and ChannelNSFW", func() {
 		sfwThreadID     snowflake.ID = 3108
 		noThreadSendCh  snowflake.ID = 3109
 		noThreadSendTh  snowflake.ID = 3110
+		lockedThreadID  snowflake.ID = 3111
+		categoryChanID  snowflake.ID = 3112
+		forumChanID     snowflake.ID = 3113
+		mediaChanID     snowflake.ID = 3114
+		zeroParentThID  snowflake.ID = 3115
 		threadModRoleID snowflake.ID = 5001
 		modUserID       snowflake.ID = 6001
 		threadMemberID  snowflake.ID = 6002
@@ -616,7 +684,7 @@ var _ = Describe("DiscordSender CanMemberPost and ChannelNSFW", func() {
 		}
 	}
 
-	newAccessSender := func() (*DiscordSender, *bot.Client) {
+	newAccessSender := func() (*DiscordSender, *bot.Client, func() []string) {
 		c := newTestClient()
 
 		c.Caches.AddRole(discord.Role{
@@ -679,8 +747,43 @@ var _ = Describe("DiscordSender CanMemberPost and ChannelNSFW", func() {
 			"parent_id": noThreadSendCh.String(),
 			"type":      discord.ChannelTypeGuildPublicThread,
 		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":              lockedThreadID.String(),
+			"guild_id":        gt.GuildID.String(),
+			"parent_id":       gt.ChannelID.String(),
+			"type":            discord.ChannelTypeGuildPublicThread,
+			"thread_metadata": map[string]any{"locked": true},
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":       categoryChanID.String(),
+			"guild_id": gt.GuildID.String(),
+			"type":     discord.ChannelTypeGuildCategory,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":       forumChanID.String(),
+			"guild_id": gt.GuildID.String(),
+			"type":     discord.ChannelTypeGuildForum,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":       mediaChanID.String(),
+			"guild_id": gt.GuildID.String(),
+			"type":     discord.ChannelTypeGuildMedia,
+		}))
+		c.Caches.AddChannel(gt.GuildChannel(map[string]any{
+			"id":       zeroParentThID.String(),
+			"guild_id": gt.GuildID.String(),
+			"type":     discord.ChannelTypeGuildPublicThread,
+		}))
 
+		var (
+			mu       sync.Mutex
+			requests []string
+		)
 		c.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			requests = append(requests, req.Method+" "+req.URL.Path)
+			mu.Unlock()
+
 			switch req.URL.Path {
 			case fmt.Sprintf("/api/v10/guilds/%d/members/%d", gt.GuildID, testUserID):
 				return jsonResp(req, http.StatusOK, map[string]any{
@@ -727,42 +830,77 @@ var _ = Describe("DiscordSender CanMemberPost and ChannelNSFW", func() {
 		d := NewDiscordSender(context.Background(), c, nil)
 		d.backoff = time.Millisecond
 
-		return d, c
+		getRequests := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+
+			return append([]string(nil), requests...)
+		}
+
+		return d, c, getRequests
 	}
 
 	ctx := context.Background()
 
 	It("allows posting in regular channels when member has view and send permissions", func() {
-		d, _ := newAccessSender()
+		d, _, _ := newAccessSender()
 
 		Expect(d.CanMemberPost(ctx, gt.ChannelID, testUserID)).To(BeTrue())
 		Expect(d.CanMemberPost(ctx, deniedChanID, testUserID)).To(BeFalse())
 	})
 
 	It("resolves uncached channels via REST and denies unknown channels", func() {
-		d, _ := newAccessSender()
+		d, _, _ := newAccessSender()
 
 		Expect(d.CanMemberPost(ctx, uncachedChanID, testUserID)).To(BeTrue())
 		Expect(d.CanMemberPost(ctx, missingChanID, testUserID)).To(BeFalse())
 	})
 
 	It("checks SendMessagesInThreads on the parent channel for threads", func() {
-		d, _ := newAccessSender()
+		d, _, _ := newAccessSender()
 
 		Expect(d.CanMemberPost(ctx, pubThreadID, testUserID)).To(BeTrue())
 		Expect(d.CanMemberPost(ctx, noThreadSendTh, testUserID)).To(BeFalse())
 	})
 
 	It("enforces private thread membership unless member has ManageThreads", func() {
-		d, _ := newAccessSender()
+		d, _, _ := newAccessSender()
 
 		Expect(d.CanMemberPost(ctx, privThreadID, testUserID)).To(BeFalse())
 		Expect(d.CanMemberPost(ctx, privThreadID, threadMemberID)).To(BeTrue())
 		Expect(d.CanMemberPost(ctx, privThreadID, modUserID)).To(BeTrue())
 	})
 
+	It("requires ManageThreads to post in locked threads", func() {
+		d, _, _ := newAccessSender()
+
+		Expect(d.CanMemberPost(ctx, lockedThreadID, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(ctx, lockedThreadID, modUserID)).To(BeTrue())
+	})
+
+	It("denies posting in non-messageable channels", func() {
+		d, _, _ := newAccessSender()
+
+		Expect(d.CanMemberPost(ctx, categoryChanID, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(ctx, forumChanID, testUserID)).To(BeFalse())
+		Expect(d.CanMemberPost(ctx, mediaChanID, testUserID)).To(BeFalse())
+	})
+
+	It("rejects threads with a zero parent ID without issuing REST GET /channels/0", func() {
+		d, _, getRequests := newAccessSender()
+
+		Expect(d.CanMemberPost(ctx, zeroParentThID, testUserID)).To(BeFalse())
+		Expect(d.ChannelNSFW(ctx, zeroParentThID)).To(BeFalse())
+
+		ok, err := d.HasChannelPerms(ctx, gt.GuildID, zeroParentThID, SendPermissions)
+		Expect(err).To(HaveOccurred())
+		Expect(ok).To(BeTrue())
+
+		Expect(getRequests()).To(BeEmpty())
+	})
+
 	It("detects NSFW channels and threads inheriting from NSFW parents", func() {
-		d, _ := newAccessSender()
+		d, _, _ := newAccessSender()
 
 		Expect(d.ChannelNSFW(ctx, nsfwChanID)).To(BeTrue())
 		Expect(d.ChannelNSFW(ctx, gt.ChannelID)).To(BeFalse())

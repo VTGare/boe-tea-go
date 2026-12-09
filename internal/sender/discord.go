@@ -66,6 +66,10 @@ func (d *DiscordSender) SendComplex(ctx context.Context, channelID snowflake.ID,
 		defer spool.RemoveFiles(message.Files)
 	}
 
+	if err := d.checkRest(); err != nil {
+		return nil, err
+	}
+
 	required := SendPermissions
 	if len(message.Files) > 0 {
 		required |= discord.PermissionAttachFiles
@@ -79,15 +83,13 @@ func (d *DiscordSender) SendComplex(ctx context.Context, channelID snowflake.ID,
 		d.log.With("error", err).Debug("permission lookup failed, attempting send")
 	}
 
-	ctx = d.callCtx(ctx)
+	ctx, cancel := d.linkCtx(ctx)
+	defer cancel()
 
 	if len(message.Files) > 0 {
-		acquireCtx, cancel := context.WithTimeout(ctx, spoolAcquireTimeout)
-		stop := context.AfterFunc(d.baseCtx(), cancel)
-		defer stop()
-		defer cancel()
-
+		acquireCtx, acquireCancel := context.WithTimeout(ctx, spoolAcquireTimeout)
 		release, err := spool.Acquire(acquireCtx)
+		acquireCancel()
 		if err != nil {
 			return nil, err
 		}
@@ -116,7 +118,12 @@ func (d *DiscordSender) SendComplex(ctx context.Context, channelID snowflake.ID,
 }
 
 func (d *DiscordSender) DeleteMessage(ctx context.Context, channelID, messageID snowflake.ID) error {
-	ctx = d.callCtx(ctx)
+	if err := d.checkRest(); err != nil {
+		return err
+	}
+
+	ctx, cancel := d.linkCtx(ctx)
+	defer cancel()
 
 	err := d.retry(ctx, func() error {
 		return d.client.Rest.DeleteMessage(channelID, messageID, rest.WithCtx(ctx))
@@ -129,7 +136,12 @@ func (d *DiscordSender) DeleteMessage(ctx context.Context, channelID, messageID 
 }
 
 func (d *DiscordSender) AddReaction(ctx context.Context, channelID, messageID snowflake.ID, emoji string) error {
-	ctx = d.callCtx(ctx)
+	if err := d.checkRest(); err != nil {
+		return err
+	}
+
+	ctx, cancel := d.linkCtx(ctx)
+	defer cancel()
 
 	err := d.retry(ctx, func() error {
 		return d.client.Rest.AddReaction(channelID, messageID, emoji, rest.WithCtx(ctx))
@@ -142,6 +154,9 @@ func (d *DiscordSender) AddReaction(ctx context.Context, channelID, messageID sn
 }
 
 func (d *DiscordSender) ChannelGuildID(ctx context.Context, channelID snowflake.ID) (snowflake.ID, error) {
+	ctx, cancel := d.linkCtx(ctx)
+	defer cancel()
+
 	channel, err := d.fetchChannel(ctx, channelID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get channel: %w", err)
@@ -155,7 +170,12 @@ func (d *DiscordSender) ChannelGuildID(ctx context.Context, channelID snowflake.
 }
 
 func (d *DiscordSender) IsMember(ctx context.Context, guildID, userID snowflake.ID) (bool, error) {
-	ctx = d.callCtx(ctx)
+	if err := d.checkRest(); err != nil {
+		return false, err
+	}
+
+	ctx, cancel := d.linkCtx(ctx)
+	defer cancel()
 
 	err := d.retry(ctx, func() error {
 		_, err := d.client.Rest.GetMember(guildID, userID, rest.WithCtx(ctx))
@@ -187,17 +207,20 @@ func (d *DiscordSender) CanMemberPost(ctx context.Context, channelID, userID sno
 		return false
 	}
 
+	ctx, cancel := d.linkCtx(ctx)
+	defer cancel()
+
 	ch, err := d.fetchChannel(ctx, channelID)
 	if err != nil {
 		return false
 	}
 
-	targetCh, ok := ch.(discord.GuildChannel)
+	targetCh, ok := ch.(discord.GuildMessageChannel)
 	if !ok {
 		return false
 	}
 
-	permCh := targetCh
+	var permCh discord.GuildChannel = targetCh
 	required := discord.PermissionViewChannel | discord.PermissionSendMessages
 
 	var privateThread *discord.GuildThread
@@ -207,7 +230,7 @@ func (d *DiscordSender) CanMemberPost(ctx context.Context, channelID, userID sno
 		}
 
 		parentID := th.ParentID()
-		if parentID == nil {
+		if parentID == nil || *parentID == 0 {
 			return false
 		}
 
@@ -223,6 +246,10 @@ func (d *DiscordSender) CanMemberPost(ctx context.Context, channelID, userID sno
 
 		permCh = parentGuildCh
 		required = discord.PermissionViewChannel | discord.PermissionSendMessagesInThreads
+		if th.ThreadMetadata.Locked {
+			required |= discord.PermissionManageThreads
+		}
+
 		if th.Type() == discord.ChannelTypeGuildPrivateThread {
 			privateThread = th
 		}
@@ -250,6 +277,9 @@ func (d *DiscordSender) ChannelNSFW(ctx context.Context, channelID snowflake.ID)
 		return false
 	}
 
+	ctx, cancel := d.linkCtx(ctx)
+	defer cancel()
+
 	ch, err := d.fetchChannel(ctx, channelID)
 	if err != nil {
 		return false
@@ -261,7 +291,7 @@ func (d *DiscordSender) ChannelNSFW(ctx context.Context, channelID snowflake.ID)
 		}
 
 		parentID := th.ParentID()
-		if parentID == nil {
+		if parentID == nil || *parentID == 0 {
 			return false
 		}
 
@@ -321,7 +351,7 @@ func (d *DiscordSender) fetchChannel(ctx context.Context, channelID snowflake.ID
 }
 
 func (d *DiscordSender) fetchMember(ctx context.Context, guildID, userID snowflake.ID) (discord.Member, bool) {
-	if d.client.Rest == nil {
+	if d.client == nil || d.client.Rest == nil {
 		return discord.Member{}, false
 	}
 
@@ -352,6 +382,10 @@ func (d *DiscordSender) fetchMember(ctx context.Context, guildID, userID snowfla
 }
 
 func (d *DiscordSender) isThreadMember(ctx context.Context, threadID, userID snowflake.ID) bool {
+	if d.client == nil {
+		return false
+	}
+
 	if d.client.Caches != nil {
 		if _, ok := d.client.Caches.ThreadMember(threadID, userID); ok {
 			return true
@@ -428,7 +462,7 @@ func (d *DiscordSender) channelPerms(channelID snowflake.ID, permissions discord
 
 	permCh := ch
 	if th, isThread := asGuildThread(ch); isThread {
-		if th == nil || th.ParentID() == nil {
+		if th == nil || th.ParentID() == nil || *th.ParentID() == 0 {
 			return true, fmt.Errorf("thread %v has no parent", channelID)
 		}
 
@@ -454,6 +488,43 @@ func (d *DiscordSender) channelPerms(channelID snowflake.ID, permissions discord
 	}
 
 	return d.client.Caches.MemberPermissionsInChannel(permCh, member).Has(permissions), nil
+}
+
+func (d *DiscordSender) checkRest() error {
+	if d.client == nil {
+		return errors.New("missing discord client")
+	}
+
+	if d.client.Rest == nil {
+		return errors.New("missing discord rest client")
+	}
+
+	return nil
+}
+
+func (d *DiscordSender) linkCtx(ctx context.Context) (context.Context, func()) {
+	base := d.baseCtx()
+	if ctx == nil {
+		return base, func() {}
+	}
+
+	if d.ctx == nil || base.Done() == nil || ctx == base {
+		return ctx, func() {}
+	}
+
+	linked, cancel := context.WithCancel(ctx)
+	if base.Err() != nil {
+		cancel()
+
+		return linked, func() {}
+	}
+
+	stop := context.AfterFunc(base, cancel)
+
+	return linked, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (d *DiscordSender) callCtx(ctx context.Context) context.Context {
@@ -531,7 +602,7 @@ func isServerError(err error) bool {
 // statusCode is the HTTP status of a Discord error, or 0 for other errors.
 func statusCode(err error) int {
 	var restErr *rest.Error
-	if !errors.As(err, &restErr) || restErr.Response == nil {
+	if !errors.As(err, &restErr) || restErr == nil || restErr.Response == nil {
 		return 0
 	}
 

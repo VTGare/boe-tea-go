@@ -97,14 +97,7 @@ func OnMessage(b *bot.Bot) gumi.FallbackHandler {
 	return func(e *events.MessageCreate) {
 		m := e.Message
 
-		rawURLs := xurls.Strict().FindAllString(m.Content, -1)
-		urls := make([]string, 0, len(rawURLs))
-		for _, u := range rawURLs {
-			if _, p := b.Match(u); p != nil {
-				urls = append(urls, u)
-			}
-		}
-
+		urls := matchURLs(b, xurls.Strict().FindAllString(m.Content, -1))
 		if len(urls) == 0 {
 			return
 		}
@@ -287,29 +280,24 @@ func cleanupDeletedChannel(b *bot.Bot, guildID, channelID snowflake.ID) {
 	}
 }
 
+const deleteCallTimeout = 10 * time.Second
+
 func OnMessageRemove(b *bot.Bot) func(*events.MessageDelete) {
 	return func(e *events.MessageDelete) {
 		log := b.Log.With("channel_id", e.ChannelID, "parent_id", e.MessageID)
 
-		ctx, cancel := botContext(b, 10*time.Second)
-		defer cancel()
-
-		deleteReposts(ctx, b, e.ChannelID.String(), []string{e.MessageID.String()}, log)
+		deleteReposts(b, e.ChannelID.String(), []string{e.MessageID.String()}, log)
 
 		if b.EmbedCache == nil {
 			return
 		}
 
-		msg, ok := b.EmbedCache.Get(
+		msg, ok := b.EmbedCache.Take(
 			e.ChannelID.String(), e.MessageID.String(),
 		)
 		if !ok {
 			return
 		}
-
-		b.EmbedCache.Remove(
-			e.ChannelID.String(), e.MessageID.String(),
-		)
 
 		if !msg.IsParent {
 			return
@@ -320,14 +308,14 @@ func OnMessageRemove(b *bot.Bot) func(*events.MessageDelete) {
 		for _, child := range msg.Children {
 			log.With("user_id", msg.AuthorID, "message_id", child.MessageID).Info("removing a child message")
 
-			err := b.Sender.DeleteMessage(ctx, dgoutils.ParseID(child.ChannelID), dgoutils.ParseID(child.MessageID))
+			err := deleteMessage(b, dgoutils.ParseID(child.ChannelID), dgoutils.ParseID(child.MessageID))
 			if err != nil && !dgoutils.IsNotFound(err) {
 				log.With("error", err, "message_id", child.MessageID).Warn("failed to delete child message")
 				continue
 			}
 
 			b.EmbedCache.Remove(child.ChannelID, child.MessageID)
-			deleteReposts(ctx, b, child.ChannelID, []string{child.MessageID}, log)
+			deleteReposts(b, child.ChannelID, []string{child.MessageID}, log)
 		}
 	}
 }
@@ -339,6 +327,24 @@ func botContext(b *bot.Bot, timeout time.Duration) (context.Context, context.Can
 	}
 
 	return context.WithTimeout(parent, timeout)
+}
+
+func deleteMessage(b *bot.Bot, channelID, messageID snowflake.ID) error {
+	ctx, cancel := botContext(b, deleteCallTimeout)
+	defer cancel()
+
+	return b.Sender.DeleteMessage(ctx, channelID, messageID)
+}
+
+func matchURLs(b *bot.Bot, rawURLs []string) []string {
+	urls := make([]string, 0, len(rawURLs))
+	for _, u := range rawURLs {
+		if _, p := b.Match(u); p != nil {
+			urls = append(urls, u)
+		}
+	}
+
+	return urls
 }
 
 func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
@@ -354,20 +360,23 @@ func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
 			"user_id", r.UserID,
 		)
 
-		ctx, cancel := botContext(b, 30*time.Second)
-		defer cancel()
-
 		name := emojiName(r.Emoji)
 		switch {
 		case name == "❌":
-			if err := deleteEmbed(ctx, b, r, log); err != nil {
+			if err := deleteEmbed(b, r, log); err != nil {
 				log.With("error", err).Error("failed to delete an embed on reaction")
 			}
 		case name == "💖" || name == "🤤":
+			ctx, cancel := botContext(b, 30*time.Second)
+			defer cancel()
+
 			if err := addBookmark(ctx, b, r, log); err != nil {
 				log.With("error", err).Error("failed to add a bookmark")
 			}
 		case name == "📫" || name == "📩":
+			ctx, cancel := botContext(b, 30*time.Second)
+			defer cancel()
+
 			if err := crosspost(ctx, b, r); err != nil {
 				log.With("error", err).Error("failed to crosspost artwork on reaction")
 			}
@@ -375,39 +384,35 @@ func OnReactionAdd(b *bot.Bot) func(*events.MessageReactionAdd) {
 	}
 }
 
-func deleteEmbed(ctx context.Context, b *bot.Bot, r *events.MessageReactionAdd, log *zap.SugaredLogger) error {
+func deleteEmbed(b *bot.Bot, r *events.MessageReactionAdd, log *zap.SugaredLogger) error {
 	if b.EmbedCache == nil {
 		return nil
 	}
 
-	msg, ok := b.EmbedCache.Get(r.ChannelID.String(), r.MessageID.String())
-	if !ok || msg.AuthorID != r.UserID.String() {
+	msg, ok := b.EmbedCache.TakeForAuthor(r.ChannelID.String(), r.MessageID.String(), r.UserID.String())
+	if !ok {
 		return nil
 	}
 
 	log.Infof("deleting a message from reaction event")
 
 	if !msg.IsParent {
-		return deleteSingleEmbed(ctx, b, r.ChannelID, r.MessageID, log)
+		return deleteSingleEmbed(b, r.ChannelID, r.MessageID, msg.AuthorID, log)
 	}
 
-	parentErr := b.Sender.DeleteMessage(ctx, r.ChannelID, r.MessageID)
+	parentErr := deleteMessage(b, r.ChannelID, r.MessageID)
 	parentDeleted := parentErr == nil || dgoutils.IsNotFound(parentErr)
 	parentForbidden := dgoutils.IsForbidden(parentErr)
 
 	if parentDeleted {
-		b.EmbedCache.Remove(r.ChannelID.String(), r.MessageID.String())
-		deleteReposts(ctx, b, r.ChannelID.String(), []string{r.MessageID.String()}, log)
+		deleteReposts(b, r.ChannelID.String(), []string{r.MessageID.String()}, log)
 	}
 
-	remaining := deleteChildren(ctx, b, r, msg.Children, log)
+	remaining := deleteChildren(b, r, msg.Children, log)
 
-	if !parentDeleted {
-		if parentForbidden && len(remaining) == 0 {
-			b.EmbedCache.Remove(r.ChannelID.String(), r.MessageID.String())
-		} else {
-			b.EmbedCache.Set(msg.AuthorID, r.ChannelID.String(), r.MessageID.String(), true, remaining...)
-		}
+	// Re-cache the parent only while it still exists and work remains.
+	if !parentDeleted && !(parentForbidden && len(remaining) == 0) {
+		b.EmbedCache.Set(msg.AuthorID, r.ChannelID.String(), r.MessageID.String(), true, remaining...)
 	}
 
 	if !parentDeleted && !parentForbidden {
@@ -417,20 +422,19 @@ func deleteEmbed(ctx context.Context, b *bot.Bot, r *events.MessageReactionAdd, 
 	return nil
 }
 
-func deleteSingleEmbed(ctx context.Context, b *bot.Bot, channelID, messageID snowflake.ID, log *zap.SugaredLogger) error {
-	err := b.Sender.DeleteMessage(ctx, channelID, messageID)
+func deleteSingleEmbed(b *bot.Bot, channelID, messageID snowflake.ID, authorID string, log *zap.SugaredLogger) error {
+	err := deleteMessage(b, channelID, messageID)
 	if err != nil && !dgoutils.IsNotFound(err) {
+		b.EmbedCache.Set(authorID, channelID.String(), messageID.String(), false)
 		return err
 	}
 
-	b.EmbedCache.Remove(channelID.String(), messageID.String())
-	deleteReposts(ctx, b, channelID.String(), []string{messageID.String()}, log)
+	deleteReposts(b, channelID.String(), []string{messageID.String()}, log)
 
 	return nil
 }
 
 func deleteChildren(
-	ctx context.Context,
 	b *bot.Bot,
 	r *events.MessageReactionAdd,
 	children []*cache.MessageInfo,
@@ -449,7 +453,7 @@ func deleteChildren(
 			"user_id", r.UserID,
 		).Infof("removing a child message")
 
-		err := b.Sender.DeleteMessage(ctx, dgoutils.ParseID(child.ChannelID), dgoutils.ParseID(child.MessageID))
+		err := deleteMessage(b, dgoutils.ParseID(child.ChannelID), dgoutils.ParseID(child.MessageID))
 		if err != nil && !dgoutils.IsNotFound(err) {
 			log.With("error", err, "message_id", child.MessageID).Warn("failed to delete child message")
 			remaining = append(remaining, child)
@@ -461,16 +465,19 @@ func deleteChildren(
 	}
 
 	for channelID, ids := range deletedByChannel {
-		deleteReposts(ctx, b, channelID, ids, log)
+		deleteReposts(b, channelID, ids, log)
 	}
 
 	return remaining
 }
 
-func deleteReposts(ctx context.Context, b *bot.Bot, channelID string, messageIDs []string, log *zap.SugaredLogger) {
+func deleteReposts(b *bot.Bot, channelID string, messageIDs []string, log *zap.SugaredLogger) {
 	if b.Reposts == nil || len(messageIDs) == 0 {
 		return
 	}
+
+	ctx, cancel := botContext(b, deleteCallTimeout)
+	defer cancel()
 
 	if err := b.Reposts.DeleteByMessages(ctx, channelID, messageIDs...); err != nil {
 		log.With("error", err, "channel_id", channelID).Warn("failed to remove repost")
@@ -485,32 +492,31 @@ func crosspost(ctx context.Context, b *bot.Bot, r *events.MessageReactionAdd) er
 		return err
 	}
 
-	dgUser, err := restClient.GetUser(r.UserID, rest.WithCtx(ctx))
-	if err != nil {
-		return err
-	}
-
-	if dgUser.Bot {
+	urls := matchURLs(b, extractMessageURLs(msg))
+	if len(urls) == 0 {
 		return nil
 	}
 
-	var url string
-	if len(msg.Embeds) > 0 {
-		url = msg.Embeds[0].URL
+	var reactor discord.User
+	if r.Member != nil {
+		reactor = r.Member.User
+	} else {
+		dgUser, err := restClient.GetUser(r.UserID, rest.WithCtx(ctx))
+		if err != nil {
+			return err
+		}
+
+		reactor = *dgUser
 	}
 
-	if url == "" {
-		url = xurls.Strict().FindString(msg.Content)
-	}
-
-	if url == "" {
+	if reactor.Bot {
 		return nil
 	}
 
 	// REST messages don't say which guild they're in.
 	msg.GuildID = r.GuildID
-	msg.Author = *dgUser
-	run := post.RunFromMessage(msg, []string{url}, false)
+	msg.Author = reactor
+	run := post.RunFromMessage(msg, urls, false)
 
 	p := post.NewPoster(post.DepsFromBot(b))
 
@@ -643,7 +649,7 @@ func resolveBookmarkArtwork(ctx context.Context, b *bot.Bot, urls []string) (*st
 		}
 
 		if art == nil || art.Len() == 0 {
-			return nil, nil
+			continue
 		}
 
 		if art.URL() != url {
@@ -658,7 +664,12 @@ func resolveBookmarkArtwork(ctx context.Context, b *bot.Bot, urls []string) (*st
 		}
 
 		toStore := art.StoreArtwork()
-		toStore.SourceKey = b.SourceKey(art.URL())
+		key := b.SourceKey(art.URL())
+		if key == "" {
+			key = provider.Info().Key + ":" + id
+		}
+
+		toStore.SourceKey = key
 
 		artworkDB, err = b.Store.CreateArtwork(ctx, toStore)
 		if err != nil {
@@ -692,13 +703,29 @@ func fetchBookmarkArtwork(ctx context.Context, b *bot.Bot, provider artworks.Pro
 }
 
 func extractMessageURLs(msg *discord.Message) []string {
-	urls := make([]string, 0, 2)
-	if len(msg.Embeds) > 0 && msg.Embeds[0].URL != "" {
-		urls = append(urls, msg.Embeds[0].URL)
+	contentURLs := xurls.Strict().FindAllString(msg.Content, -1)
+	urls := make([]string, 0, len(msg.Embeds)+len(contentURLs))
+	seen := make(map[string]struct{}, len(msg.Embeds)+len(contentURLs))
+
+	add := func(u string) {
+		if u == "" {
+			return
+		}
+
+		if _, ok := seen[u]; ok {
+			return
+		}
+
+		seen[u] = struct{}{}
+		urls = append(urls, u)
 	}
 
-	if url := xurls.Strict().FindString(msg.Content); url != "" {
-		urls = append(urls, url)
+	for _, emb := range msg.Embeds {
+		add(emb.URL)
+	}
+
+	for _, u := range contentURLs {
+		add(u)
 	}
 
 	return urls
@@ -729,16 +756,31 @@ func OnReactionRemove(b *bot.Bot) func(*events.MessageReactionRemove) {
 		ctx, cancel := botContext(b, 10*time.Second)
 		defer cancel()
 
-		removeBookmark(ctx, b, r, name, log)
+		removeBookmark(ctx, b, r, log)
 	}
 }
 
-func removeBookmark(ctx context.Context, b *bot.Bot, r *events.MessageReactionRemove, emoji string, log *zap.SugaredLogger) {
+func removeBookmark(ctx context.Context, b *bot.Bot, r *events.MessageReactionRemove, log *zap.SugaredLogger) {
 	restClient := r.Client().Rest
 
 	msg, err := restClient.GetMessage(r.ChannelID, r.MessageID, rest.WithCtx(ctx))
 	if err != nil {
 		log.With("error", err).Error("failed to get discord message")
+		return
+	}
+
+	urls := extractMessageURLs(msg)
+	if len(urls) == 0 {
+		return
+	}
+
+	artworkDB, err := findExistingArtwork(ctx, b, urls)
+	if err != nil {
+		log.With("error", err).Error("failed to find an artwork")
+		return
+	}
+
+	if artworkDB == nil {
 		return
 	}
 
@@ -752,28 +794,13 @@ func removeBookmark(ctx context.Context, b *bot.Bot, r *events.MessageReactionRe
 		return
 	}
 
-	urls := extractMessageURLs(msg)
-	if len(urls) == 0 {
-		return
-	}
-
-	hasSibling, err := hasSiblingReaction(ctx, restClient, msg, r.ChannelID, r.MessageID, r.UserID, emoji)
+	hasRemaining, err := hasBookmarkReaction(ctx, restClient, msg, r.ChannelID, r.MessageID, r.UserID)
 	if err != nil {
-		log.With("error", err).Warn("failed to check sibling bookmark reaction")
+		log.With("error", err).Warn("failed to check remaining bookmark reaction")
 		return
 	}
 
-	if hasSibling {
-		return
-	}
-
-	artworkDB, err := findExistingArtwork(ctx, b, urls)
-	if err != nil {
-		log.With("error", err).Error("failed to find an artwork")
-		return
-	}
-
-	if artworkDB == nil {
+	if hasRemaining {
 		return
 	}
 
@@ -797,19 +824,79 @@ func removeBookmark(ctx context.Context, b *bot.Bot, r *events.MessageReactionRe
 	sendBookmarkRemovedDM(ctx, b, r, artworkDB, log)
 }
 
-func findExistingArtwork(ctx context.Context, b *bot.Bot, urls []string) (*store.Artwork, error) {
-	for _, url := range urls {
-		found, err := b.FindArtwork(ctx, url)
-		if err != nil {
-			if errors.Is(err, store.ErrArtworkNotFound) {
-				continue
-			}
+func findArtworkIfExists(ctx context.Context, b *bot.Bot, url string) (*store.Artwork, error) {
+	found, err := b.FindArtwork(ctx, url)
+	if errors.Is(err, store.ErrArtworkNotFound) {
+		return nil, nil
+	}
 
-			return nil, err
+	return found, err
+}
+
+func cachedArtwork(b *bot.Bot, provider artworks.Provider, id string) artworks.Artwork {
+	if b.ArtworkCache == nil {
+		return nil
+	}
+
+	cached, _ := b.ArtworkCache.Get(provider.Info().Key + ":" + id)
+
+	return cached
+}
+
+func findFallbackArtwork(ctx context.Context, b *bot.Bot, provider artworks.Provider, id, rawURL string) (*store.Artwork, error) {
+	art, err := fetchBookmarkArtwork(ctx, b, provider, id)
+	if errors.Is(err, artworks.ErrArtworkNotFound) {
+		return nil, nil
+	}
+
+	if err != nil || art == nil || art.URL() == "" || art.URL() == rawURL {
+		return nil, err
+	}
+
+	return findArtworkIfExists(ctx, b, art.URL())
+}
+
+func findExistingArtwork(ctx context.Context, b *bot.Bot, urls []string) (*store.Artwork, error) {
+	type fallbackCandidate struct {
+		url      string
+		id       string
+		provider artworks.Provider
+	}
+
+	var fallbacks []fallbackCandidate
+
+	for _, url := range urls {
+		found, err := findArtworkIfExists(ctx, b, url)
+		if err != nil || found != nil {
+			return found, err
 		}
 
-		if found != nil {
-			return found, nil
+		id, provider := b.Match(url)
+		if provider == nil {
+			continue
+		}
+
+		if cached := cachedArtwork(b, provider, id); cached != nil {
+			if cached.URL() != "" && cached.URL() != url {
+				found, err = findArtworkIfExists(ctx, b, cached.URL())
+				if err != nil || found != nil {
+					return found, err
+				}
+			}
+
+			continue
+		}
+
+		// Bluesky handle URLs can resolve to a different DID key than the raw handle.
+		if provider.Info().Key == "bluesky" && !strings.HasPrefix(id, "did:") {
+			fallbacks = append(fallbacks, fallbackCandidate{url: url, id: id, provider: provider})
+		}
+	}
+
+	for _, cand := range fallbacks {
+		found, err := findFallbackArtwork(ctx, b, cand.provider, cand.id, cand.url)
+		if err != nil || found != nil {
+			return found, err
 		}
 	}
 
@@ -842,38 +929,62 @@ func sendBookmarkRemovedDM(ctx context.Context, b *bot.Bot, r *events.MessageRea
 	}
 }
 
-func hasSiblingReaction(
+func hasBookmarkReaction(
 	ctx context.Context,
 	restClient rest.Rest,
 	msg *discord.Message,
 	channelID, messageID, userID snowflake.ID,
-	removed string,
 ) (bool, error) {
-	sibling := "💖"
-	if removed == "💖" {
-		sibling = "🤤"
-	}
-
-	var rxn *discord.MessageReaction
-	for i := range msg.Reactions {
-		if msg.Reactions[i].Emoji.ID == 0 && msg.Reactions[i].Emoji.Name == sibling {
-			rxn = &msg.Reactions[i]
-			break
-		}
-	}
-
-	if rxn == nil || rxn.Count == 0 || (rxn.Count == 1 && rxn.Me) {
-		return false, nil
-	}
-
 	// Discord's after parameter is exclusive, so userID-1 returns userID first when present.
 	after := 0
 	if userID > 0 {
 		after = int(userID - 1)
 	}
 
-	if rxn.CountDetails.Normal > 0 || rxn.CountDetails.Burst == 0 {
-		users, err := restClient.GetReactions(channelID, messageID, sibling, discord.MessageReactionTypeNormal, after, 1, rest.WithCtx(ctx))
+	for _, emoji := range []string{"💖", "🤤"} {
+		rxn := findReaction(msg.Reactions, emoji)
+		if rxn == nil || rxn.Count == 0 {
+			continue
+		}
+
+		present, err := hasUserReaction(ctx, restClient, channelID, messageID, userID, after, emoji, rxn)
+		if err != nil || present {
+			return present, err
+		}
+	}
+
+	return false, nil
+}
+
+func findReaction(reactions []discord.MessageReaction, emoji string) *discord.MessageReaction {
+	for i := range reactions {
+		if reactions[i].Emoji.ID == 0 && reactions[i].Emoji.Name == emoji {
+			return &reactions[i]
+		}
+	}
+
+	return nil
+}
+
+func hasUserReaction(
+	ctx context.Context,
+	restClient rest.Rest,
+	channelID, messageID, userID snowflake.ID,
+	after int,
+	emoji string,
+	rxn *discord.MessageReaction,
+) (bool, error) {
+	checkNormal := false
+	checkBurst := false
+	if rxn.CountDetails.Normal > 0 || rxn.CountDetails.Burst > 0 {
+		checkNormal = rxn.CountDetails.Normal > 0 && !(rxn.CountDetails.Normal == 1 && rxn.Me)
+		checkBurst = rxn.CountDetails.Burst > 0 && !(rxn.CountDetails.Burst == 1 && rxn.MeBurst)
+	} else {
+		checkNormal = !(rxn.Count == 1 && rxn.Me)
+	}
+
+	if checkNormal {
+		users, err := restClient.GetReactions(channelID, messageID, emoji, discord.MessageReactionTypeNormal, after, 1, rest.WithCtx(ctx))
 		if err != nil {
 			return true, err
 		}
@@ -883,8 +994,8 @@ func hasSiblingReaction(
 		}
 	}
 
-	if rxn.CountDetails.Burst > 0 {
-		users, err := restClient.GetReactions(channelID, messageID, sibling, discord.MessageReactionTypeBurst, after, 1, rest.WithCtx(ctx))
+	if checkBurst {
+		users, err := restClient.GetReactions(channelID, messageID, emoji, discord.MessageReactionTypeBurst, after, 1, rest.WithCtx(ctx))
 		if err != nil {
 			return true, err
 		}

@@ -250,6 +250,13 @@ func restError(status int) error {
 	return &rest.Error{Response: &http.Response{StatusCode: status, Status: http.StatusText(status)}}
 }
 
+func restCodeError(status int, code rest.JSONErrorCode) error {
+	return &rest.Error{
+		Response: &http.Response{StatusCode: status, Status: http.StatusText(status)},
+		Code:     code,
+	}
+}
+
 var _ = Describe("Classify", func() {
 	It("marks skips as no-perms", func() {
 		Expect(classify(sender.ErrSkipped)).To(Equal(KindNoPerms))
@@ -455,6 +462,24 @@ var _ = Describe("Repost notices", func() {
 		Expect(deps.fake.Expired).To(HaveLen(1))
 	})
 
+	It("keeps the original when ViewChannel is denied and checks ViewChannel with ManageMessages", func() {
+		recSender := &permRecordingSender{
+			FakeSender: sender.NewFake(),
+		}
+		recSender.DeniedPerms = discord.PermissionViewChannel
+		poster.deps.Sender = recSender
+
+		Expect(poster.notifyReposts(context.Background(), guild, run, hits, 1)).To(Succeed())
+
+		Expect(recSender.Deleted).To(BeEmpty())
+		Expect(recSender.Complex).To(HaveLen(1))
+		Expect(recSender.Complex[0].Message.MessageReference).NotTo(BeNil())
+
+		checks := recSender.permChecks()
+		Expect(checks).To(HaveLen(1))
+		Expect(checks[0].perms).To(Equal(discord.PermissionViewChannel | discord.PermissionManageMessages))
+	})
+
 	It("shows the original channel when detected across channels in server scope", func() {
 		crossHit := []repostHit{{
 			record: &repost.Record{
@@ -532,15 +557,73 @@ var _ = Describe("Crossposting", func() {
 	var (
 		poster *Poster
 		deps   *testDeps
-		run    = newTestRun()
+		run    Post
 	)
 
 	BeforeEach(func() {
 		poster, deps = newTestPoster()
 
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+		deps.match = matchProvider(provider)
+		run = newTestRun("https://example.com/a")
+
 		deps.fake.ChannelGuilds = map[snowflake.ID]snowflake.ID{crossChannel: crossGuildID, pairChannel: crossGuildID}
 		deps.fake.Members = map[sender.MemberKey]bool{{GuildID: crossGuildID, UserID: testAuthorID}: true}
 		deps.users.user = &store.User{ID: testAuthorID.String()}
+	})
+
+	It("returns early for non-artwork URLs without hitting stores or sender", func() {
+		recSender := &permRecordingSender{FakeSender: sender.NewFake()}
+		poster.deps.Sender = recSender
+
+		sent, err := poster.Crosspost(context.Background(), newTestRun("https://youtube.com/watch?v=abc"), testAuthorID, crosspostGroup(crossChannel))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(BeNil())
+		Expect(deps.users.calls()).To(Equal(0))
+		Expect(deps.guilds.guildCalls()).To(Equal(0))
+		Expect(recSender.ComplexSent()).To(BeEmpty())
+		Expect(recSender.permChecks()).To(BeEmpty())
+		Expect(recSender.nsfwChecks()).To(Equal(0))
+	})
+
+	It("delivers and finalizes when caller ctx expires right after fetch", func() {
+		baseCtx, cancelBase := context.WithCancel(context.Background())
+		defer cancelBase()
+		poster.deps.BaseCtx = baseCtx
+
+		ctxSender := &ctxCheckingSender{FakeSender: sender.NewFake()}
+		ctxSender.ChannelGuilds = map[snowflake.ID]snowflake.ID{crossChannel: crossGuildID}
+		ctxSender.Members = map[sender.MemberKey]bool{{GuildID: crossGuildID, UserID: testAuthorID}: true}
+		poster.deps.Sender = ctxSender
+
+		callCtx, cancelCall := context.WithCancel(context.Background())
+		defer cancelCall()
+
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+			onFind: func(_ context.Context, _ string) error {
+				cancelCall()
+
+				return nil
+			},
+		}
+		deps.match = matchProvider(provider)
+		deps.guilds.guild = &store.Guild{
+			ID:      crossGuildID.String(),
+			Posting: store.Posting{Limit: 10, Crosspost: true, Reactions: true},
+		}
+
+		sent, err := poster.Crosspost(callCtx, newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(ctxSender.ComplexSent()).To(HaveLen(1))
+		Expect(ctxSender.ReactionsAdded()).To(HaveLen(2))
 	})
 
 	It("sends to member channels without touching the group", func() {
@@ -776,6 +859,149 @@ var _ = Describe("Sending posts", func() {
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(deps.recorded).To(HaveLen(2))
+	})
+
+	It("still auto-crossposts when missing send permissions in the source channel", func() {
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+
+		recSender := &permRecordingSender{
+			FakeSender: sender.NewFake(),
+			deniedByChan: map[snowflake.ID]discord.Permissions{
+				testChannelID: discord.PermissionSendMessages,
+			},
+		}
+		recSender.ChannelGuilds = map[snowflake.ID]snowflake.ID{crossChannel: crossGuildID}
+		recSender.Members = map[sender.MemberKey]bool{{GuildID: crossGuildID, UserID: testAuthorID}: true}
+		poster.deps.Sender = recSender
+
+		deps.match = matchProvider(provider)
+		deps.guilds.byID = map[string]*store.Guild{
+			testGuildID.String(): {
+				ID:      testGuildID.String(),
+				Posting: store.Posting{Limit: 10},
+			},
+			crossGuildID.String(): {
+				ID:      crossGuildID.String(),
+				Posting: store.Posting{Limit: 10, Crosspost: true},
+			},
+		}
+		deps.users.user = &store.User{
+			ID:        testAuthorID.String(),
+			Crosspost: true,
+			Groups: []*store.Group{{
+				Name:     "g",
+				Parent:   testChannelID.String(),
+				Children: []string{crossChannel.String()},
+			}},
+		}
+
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/a"))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		Expect(sent[0].ChannelID).To(Equal(crossChannel.String()))
+		Expect(recSender.ComplexSent()).To(HaveLen(1))
+		Expect(recSender.ComplexSent()[0].ChannelID).To(Equal(crossChannel))
+	})
+
+	It("delivers and finalizes when caller ctx expires right after fetch", func() {
+		baseCtx, cancelBase := context.WithCancel(context.Background())
+		defer cancelBase()
+		poster.deps.BaseCtx = baseCtx
+
+		ctxSender := &ctxCheckingSender{FakeSender: sender.NewFake()}
+		poster.deps.Sender = ctxSender
+
+		callCtx, cancelCall := context.WithCancel(context.Background())
+		defer cancelCall()
+
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 2}},
+			onFind: func(_ context.Context, _ string) error {
+				cancelCall()
+
+				return nil
+			},
+		}
+		deps.match = matchProvider(provider)
+		deps.guilds.guild.Posting.Reactions = true
+
+		sent, err := poster.Send(callCtx, newTestRun("https://example.com/a"))
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(2))
+		Expect(ctxSender.ComplexSent()).To(HaveLen(2))
+		Expect(ctxSender.ReactionsAdded()).To(HaveLen(4))
+		Expect(deps.reposts.created()).To(HaveLen(1))
+	})
+
+	It("stops without delivering when caller ctx is cancelled before fetch completes", func() {
+		ctxSender := &ctxCheckingSender{FakeSender: sender.NewFake()}
+		poster.deps.Sender = ctxSender
+
+		callCtx, cancelCall := context.WithCancel(context.Background())
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+			onFind: func(ctx context.Context, _ string) error {
+				cancelCall()
+
+				return ctx.Err()
+			},
+		}
+		deps.match = matchProvider(provider)
+
+		sent, err := poster.Send(callCtx, newTestRun("https://example.com/a"))
+
+		Expect(err).To(MatchError(context.Canceled))
+		Expect(sent).To(BeEmpty())
+		Expect(ctxSender.ComplexSent()).To(BeEmpty())
+	})
+
+	It("stops writes immediately when BaseCtx is cancelled mid-delivery", func() {
+		baseCtx, cancelBase := context.WithCancel(context.Background())
+		poster.deps.BaseCtx = baseCtx
+
+		ctxSender := &ctxCheckingSender{
+			FakeSender: sender.NewFake(),
+			afterSend: func(ctx context.Context, sentCount int) {
+				if sentCount == 1 {
+					cancelBase()
+
+					Eventually(ctx.Done()).Should(BeClosed())
+				}
+			},
+		}
+		poster.deps.Sender = ctxSender
+
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 3}},
+		}
+		deps.match = matchProvider(provider)
+		deps.guilds.guild.Posting.Reactions = true
+
+		sent, err := poster.Send(context.Background(), newTestRun("https://example.com/a"))
+
+		Expect(err).To(MatchError(context.Canceled))
+		Expect(sent).To(HaveLen(1))
+		Expect(ctxSender.ComplexSent()).To(HaveLen(1))
+		Expect(ctxSender.ReactionsAdded()).To(BeEmpty())
+	})
+
+	It("cancels writeContext immediately when BaseCtx is already cancelled", func() {
+		baseCtx, cancelBase := context.WithCancel(context.Background())
+		cancelBase()
+		poster.deps.BaseCtx = baseCtx
+
+		writeCtx, cancelWrite := poster.writeContext(context.Background())
+		defer cancelWrite()
+
+		Expect(writeCtx.Err()).To(MatchError(context.Canceled))
 	})
 
 	It("delivers DMs through the DM guild without reposts or crossposts", func() {
@@ -1112,11 +1338,18 @@ var _ = Describe("Leaving the input group alone", func() {
 	var (
 		poster *Poster
 		deps   *testDeps
-		run    = newTestRun()
+		run    Post
 	)
 
 	BeforeEach(func() {
 		poster, deps = newTestPoster()
+
+		provider := &stubProvider{
+			ids:  map[string]string{"https://example.com/a": "a"},
+			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
+		}
+		deps.match = matchProvider(provider)
+		run = newTestRun("https://example.com/a")
 
 		deps.fake.ChannelGuilds = map[snowflake.ID]snowflake.ID{crossChannel: crossGuildID, pairChannel: crossGuildID}
 		deps.fake.Members = map[sender.MemberKey]bool{{GuildID: crossGuildID, UserID: testAuthorID}: true}
@@ -1341,6 +1574,7 @@ type permRecordingSender struct {
 	mu           sync.Mutex
 	checks       []permCheck
 	deniedByChan map[snowflake.ID]discord.Permissions
+	nsfwCalls    int
 }
 
 func (s *permRecordingSender) HasChannelPerms(ctx context.Context, guildID, channelID snowflake.ID, perms discord.Permissions) (bool, error) {
@@ -1356,11 +1590,65 @@ func (s *permRecordingSender) HasChannelPerms(ctx context.Context, guildID, chan
 	return s.FakeSender.HasChannelPerms(ctx, guildID, channelID, perms)
 }
 
+func (s *permRecordingSender) ChannelNSFW(ctx context.Context, channelID snowflake.ID) bool {
+	s.mu.Lock()
+	s.nsfwCalls++
+	s.mu.Unlock()
+
+	return s.FakeSender.ChannelNSFW(ctx, channelID)
+}
+
 func (s *permRecordingSender) permChecks() []permCheck {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return append([]permCheck(nil), s.checks...)
+}
+
+func (s *permRecordingSender) nsfwChecks() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.nsfwCalls
+}
+
+type ctxCheckingSender struct {
+	*sender.FakeSender
+
+	mu        sync.Mutex
+	sentCount int
+	afterSend func(ctx context.Context, sentCount int)
+}
+
+func (s *ctxCheckingSender) SendComplex(ctx context.Context, channelID snowflake.ID, message discord.MessageCreate) (*discord.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	msg, err := s.FakeSender.SendComplex(ctx, channelID, message)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	s.sentCount++
+	count := s.sentCount
+	hook := s.afterSend
+	s.mu.Unlock()
+
+	if hook != nil {
+		hook(ctx, count)
+	}
+
+	return msg, nil
+}
+
+func (s *ctxCheckingSender) AddReaction(ctx context.Context, channelID, messageID snowflake.ID, emoji string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return s.FakeSender.AddReaction(ctx, channelID, messageID, emoji)
 }
 
 var _ = Describe("Finalize reactions", func() {
@@ -1425,13 +1713,59 @@ var _ = Describe("Finalize reactions", func() {
 		Expect(deps.fake.Reactions[0].Emoji).To(Equal("💖"))
 	})
 
+	It("skips reactions when ReadMessageHistory permission is denied", func() {
+		recSender := &permRecordingSender{FakeSender: sender.NewFake()}
+		poster.deps.Sender = recSender
+
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "a", images: 1},
+		), run, runOpts{})
+		Expect(err).NotTo(HaveOccurred())
+
+		recSender.DeniedPerms = discord.PermissionReadMessageHistory
+		fetched := fetchResults{items: testItems(&stubArtwork{id: "a", images: 1})}
+
+		Expect(poster.finalize(context.Background(), guild, testChannelID, run, delivered.pages, fetched, runOpts{})).To(Succeed())
+		Expect(recSender.ReactionsAdded()).To(BeEmpty())
+
+		checks := recSender.permChecks()
+		Expect(checks).To(HaveLen(1))
+		Expect(checks[0].perms).To(Equal(
+			discord.PermissionViewChannel | discord.PermissionReadMessageHistory | discord.PermissionAddReactions,
+		))
+	})
+
+	It("continues reacting to bot pages when origin reaction is blocked with 90001", func() {
+		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
+			&stubArtwork{id: "a", images: 2},
+		), run, runOpts{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(delivered.pages).To(HaveLen(2))
+
+		deps.fake.ReactErrByMsg = map[snowflake.ID]error{
+			testMessageID: restCodeError(http.StatusForbidden, rest.JSONErrorCodeReactionBlocked),
+		}
+		fetched := fetchResults{
+			items:         testItems(&stubArtwork{id: "a", images: 2}),
+			originTwitter: true,
+		}
+
+		Expect(poster.finalize(context.Background(), guild, testChannelID, run, delivered.pages, fetched, runOpts{})).To(Succeed())
+		Expect(deps.fake.Reactions).To(HaveLen(5))
+		Expect(deps.fake.Reactions[0].MessageID).To(Equal(testMessageID))
+		Expect(deps.fake.Reactions[1].MessageID).To(Equal(delivered.pages[0].msg.ID))
+		Expect(deps.fake.Reactions[2].MessageID).To(Equal(delivered.pages[0].msg.ID))
+		Expect(deps.fake.Reactions[3].MessageID).To(Equal(delivered.pages[1].msg.ID))
+		Expect(deps.fake.Reactions[4].MessageID).To(Equal(delivered.pages[1].msg.ID))
+	})
+
 	It("stops immediately after a 403 on the origin tweet without reacting to pages", func() {
 		delivered, err := poster.deliver(context.Background(), guild, testChannelID, testItems(
 			&stubArtwork{id: "a", images: 2},
 		), run, runOpts{})
 		Expect(err).NotTo(HaveOccurred())
 
-		deps.fake.ReactErr = restError(http.StatusForbidden)
+		deps.fake.ReactErr = restCodeError(http.StatusForbidden, rest.JSONErrorCodeLackPermissionsToPerformAction)
 		fetched := fetchResults{
 			items:         testItems(&stubArtwork{id: "a", images: 2}),
 			originTwitter: true,

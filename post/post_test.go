@@ -91,6 +91,7 @@ type stubProvider struct {
 	fail   map[string]error
 	delays map[string]time.Duration
 	delay  time.Duration
+	onFind func(ctx context.Context, id string) error
 	calls  []string
 }
 
@@ -100,10 +101,17 @@ func (p *stubProvider) Match(url string) (string, bool) {
 	return id, ok
 }
 
-func (p *stubProvider) Find(_ context.Context, id string) (artworks.Artwork, error) {
+func (p *stubProvider) Find(ctx context.Context, id string) (artworks.Artwork, error) {
 	p.mu.Lock()
 	p.calls = append(p.calls, id)
+	onFind := p.onFind
 	p.mu.Unlock()
+
+	if onFind != nil {
+		if err := onFind(ctx, id); err != nil {
+			return nil, err
+		}
+	}
 
 	if p.delay > 0 {
 		time.Sleep(p.delay)
@@ -158,16 +166,21 @@ func (p *stubProvider) findCalls() []string {
 type stubGuilds struct {
 	mu    sync.Mutex
 	guild *store.Guild
+	byID  map[string]*store.Guild
 	err   error
 	calls int
 }
 
-func (s *stubGuilds) Guild(context.Context, string) (*store.Guild, error) {
+func (s *stubGuilds) Guild(_ context.Context, id string) (*store.Guild, error) {
 	s.mu.Lock()
 	s.calls++
+	g := s.guild
+	if found, ok := s.byID[id]; ok {
+		g = found
+	}
 	s.mu.Unlock()
 
-	return s.guild, s.err
+	return g, s.err
 }
 
 func (s *stubGuilds) guildCalls() int {
@@ -350,7 +363,7 @@ func newTestRun(urls ...string) Post {
 		AuthorID:   testAuthorID,
 		AuthorName: "tester",
 		URLs:       urls,
-		Skip:       SkipFilter{Indices: map[int]struct{}{}},
+		Skip:       SkipFilter{Indices: make(map[int]struct{})},
 	}
 }
 

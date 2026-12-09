@@ -157,7 +157,12 @@ func (r *Poster) notifyReposts(ctx context.Context, guild *store.Guild, run Post
 	deleted := false
 
 	if guild.Repost.Mode == store.RepostStrict && !run.IsInteraction && matched == len(hits) {
-		perm, err := r.deps.Sender.HasChannelPerms(ctx, run.GuildID, run.ChannelID, discord.PermissionManageMessages)
+		perm, err := r.deps.Sender.HasChannelPerms(
+			ctx,
+			run.GuildID,
+			run.ChannelID,
+			discord.PermissionViewChannel|discord.PermissionManageMessages,
+		)
 		if err != nil {
 			log.With("error", err).Warn("failed to check delete message perms")
 		}

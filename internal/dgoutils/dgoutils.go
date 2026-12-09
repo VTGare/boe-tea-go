@@ -107,14 +107,22 @@ func ParseID(s string) snowflake.ID {
 func IsForbidden(err error) bool {
 	var restErr *rest.Error
 
-	return errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusForbidden
+	return errors.As(err, &restErr) && restErr != nil && restErr.Response != nil && restErr.Response.StatusCode == http.StatusForbidden
 }
 
 // IsNotFound reports whether Discord returned 404.
 func IsNotFound(err error) bool {
 	var restErr *rest.Error
 
-	return errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound
+	return errors.As(err, &restErr) && restErr != nil && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound
+}
+
+// IsReactionBlocked reports whether Discord rejected a reaction with code 90001
+// because the message author blocked the bot.
+func IsReactionBlocked(err error) bool {
+	var restErr *rest.Error
+
+	return errors.As(err, &restErr) && restErr != nil && restErr.Code == rest.JSONErrorCodeReactionBlocked
 }
 
 func SendDM(c *bot.Client, userID snowflake.ID, embed discord.Embed) error {

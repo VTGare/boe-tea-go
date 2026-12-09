@@ -301,22 +301,25 @@ func share(b *bot.Bot, defaultMode post.SkipMode) gumi.Handler {
 			return err
 		}
 
-		cacheSlashShare(reqCtx, ctx, b, run, sent)
+		cacheSlashShare(ctx, b, run, sent)
 
 		return nil
 	}
 }
 
-func cacheSlashShare(reqCtx context.Context, ctx *gumi.Context, b *bot.Bot, run post.Post, sent []*cache.MessageInfo) {
+func cacheSlashShare(ctx *gumi.Context, b *bot.Bot, run post.Post, sent []*cache.MessageInfo) {
 	if b.EmbedCache == nil || len(sent) == 0 {
 		return
 	}
 
 	if ctx.Client != nil && ctx.Client.Rest != nil && ctx.Interaction != nil {
+		ackCtx, cancel := context.WithTimeout(ctx.Context(), 5*time.Second)
+		defer cancel()
+
 		ack, err := ctx.Client.Rest.GetInteractionResponse(
 			ctx.Interaction.ApplicationID(),
 			ctx.Interaction.Token(),
-			rest.WithCtx(reqCtx),
+			rest.WithCtx(ackCtx),
 		)
 		if err == nil && ack != nil && ack.ID != 0 {
 			channelID := ack.ChannelID

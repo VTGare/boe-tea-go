@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/boe-tea-go/bot"
@@ -19,7 +20,10 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const defaultMaxConcurrency = 8
+const (
+	defaultMaxConcurrency = 8
+	writeTimeout          = 5 * time.Minute
+)
 
 type GuildStore interface {
 	Guild(ctx context.Context, guildID string) (*store.Guild, error)
@@ -31,6 +35,8 @@ type UserStore interface {
 }
 
 type Deps struct {
+	BaseCtx context.Context
+
 	Guilds GuildStore
 	Users  UserStore
 
@@ -72,6 +78,28 @@ func NewPoster(deps Deps) *Poster {
 	}
 }
 
+// writeContext gives Discord writes their own timeout independent of the
+// caller's fetch deadline, while still cancelling when BaseCtx ends.
+func (r *Poster) writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	if r.deps.BaseCtx == nil {
+		return writeCtx, cancel
+	}
+
+	if r.deps.BaseCtx.Err() != nil {
+		cancel()
+
+		return writeCtx, cancel
+	}
+
+	stop := context.AfterFunc(r.deps.BaseCtx, cancel)
+
+	return writeCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // Send posts the artworks for run.
 func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, error) {
 	if !r.hasMatch(run.URLs) {
@@ -106,9 +134,15 @@ func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, erro
 	fetched, err := r.fetch(ctx, guild, run.ChannelID, run.URLs, opts)
 	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to fetch artworks: %w", err))
+		if ctx.Err() != nil && fetched.empty() {
+			return nil, errors.Join(errs...)
+		}
 	}
 
-	delivered, err := r.deliver(ctx, guild, run.ChannelID, fetched.items, run, opts)
+	writeCtx, cancelWrite := r.writeContext(ctx)
+	defer cancelWrite()
+
+	delivered, err := r.deliver(writeCtx, guild, run.ChannelID, fetched.items, run, opts)
 	if err != nil {
 		if _, ok := errors.AsType[*renderError](err); ok {
 			errs = append(errs, err)
@@ -119,27 +153,25 @@ func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, erro
 		errs = append(errs, err)
 	}
 
-	raced := r.recordReposts(ctx, guild, run.ChannelID, run, opts, fetched, delivered)
+	raced := r.recordReposts(writeCtx, guild, run.ChannelID, run, opts, fetched, delivered)
 	allReposts := append(fetched.reposts, raced...)
 
-	if err := r.finalize(ctx, guild, run.ChannelID, run, delivered.pages, fetched, opts); err != nil {
+	if err := r.finalize(writeCtx, guild, run.ChannelID, run, delivered.pages, fetched, opts); err != nil {
 		errs = append(errs, err)
 	}
 
 	// Repost notices are extra: if one fails, log it and carry on.
-	_ = r.notifyReposts(ctx, guild, run, allReposts, fetched.matched)
+	_ = r.notifyReposts(writeCtx, guild, run, allReposts, fetched.matched)
 
 	sent := pagesToInfos(delivered.pages)
 
-	if fetched.matched > 0 {
-		if group, ok := user.FindGroup(run.ChannelID.String()); user.Crosspost && ok {
-			cross, err := r.Crosspost(ctx, run, run.AuthorID, group)
-			if err != nil {
-				errs = append(errs, err)
-			}
-
-			sent = append(sent, cross...)
+	if group, ok := user.FindGroup(run.ChannelID.String()); user.Crosspost && ok {
+		cross, err := r.Crosspost(writeCtx, run, run.AuthorID, group)
+		if err != nil {
+			errs = append(errs, err)
 		}
+
+		sent = append(sent, cross...)
 	}
 
 	return sent, errors.Join(errs...)
@@ -148,6 +180,10 @@ func (r *Poster) Send(ctx context.Context, run Post) ([]*cache.MessageInfo, erro
 // Crosspost posts to every channel in group. A failed channel doesn't
 // stop the others; all errors are returned together.
 func (r *Poster) Crosspost(ctx context.Context, run Post, userID snowflake.ID, group *store.Group) ([]*cache.MessageInfo, error) {
+	if !r.hasMatch(run.URLs) {
+		return nil, nil
+	}
+
 	user, err := r.deps.Users.User(ctx, userID.String())
 	if err != nil {
 		return nil, err
@@ -246,9 +282,10 @@ func pagesToInfos(pages []sentPage) []*cache.MessageInfo {
 // DepsFromBot wires a Poster from a running bot.
 func DepsFromBot(b *bot.Bot) Deps {
 	deps := Deps{
-		Guilds: b.Store,
-		Users:  b.Store,
-		Match:  b.Match,
+		BaseCtx: b.Context,
+		Guilds:  b.Store,
+		Users:   b.Store,
+		Match:   b.Match,
 	}
 
 	deps.Reposts = b.Reposts

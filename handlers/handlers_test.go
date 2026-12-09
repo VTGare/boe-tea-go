@@ -40,6 +40,7 @@ type handlerTestStore struct {
 	artworksByURL  map[string]*store.Artwork
 	nextArtworkID  int
 	guildCalls     int
+	userCalls      int
 	deletedArtCh   map[string][]string
 	addedBookmarks []*store.Bookmark
 	deletedFavs    []*store.Bookmark
@@ -103,6 +104,8 @@ func (s *handlerTestStore) DeleteArtChannels(_ context.Context, guildID string, 
 func (s *handlerTestStore) User(_ context.Context, id string) (*store.User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.userCalls++
 
 	u, ok := s.users[id]
 	if !ok {
@@ -489,7 +492,175 @@ var _ = Describe("Delete embed and message removal", func() {
 		_, err = findRepost(channelID.String(), "stub:c2")
 		Expect(err).To(MatchError(repost.ErrNotFound))
 	})
+
+	It("does not evict cache when a non-author reacts X", func() {
+		const strangerID snowflake.ID = 999
+
+		children := []*cache.MessageInfo{
+			{ChannelID: channelID.String(), MessageID: child1ID.String()},
+		}
+		post.CacheResult(b.EmbedCache, authorID, channelID, parentID, children)
+
+		disgoClient, _ := gumitest.NewClient()
+		gid := guildID
+		emoji := "❌"
+		OnReactionAdd(b)(&events.MessageReactionAdd{
+			GenericReaction: &events.GenericReaction{
+				GenericEvent: events.NewGenericEvent(disgoClient, 0, 0),
+				UserID:       strangerID,
+				ChannelID:    channelID,
+				MessageID:    parentID,
+				GuildID:      &gid,
+				Emoji:        discord.PartialEmoji{Name: &emoji},
+			},
+		})
+
+		Expect(fake.Deleted).To(BeEmpty())
+		_, ok := b.EmbedCache.Get(channelID.String(), parentID.String())
+		Expect(ok).To(BeTrue())
+
+		sendDeleteReaction(channelID, parentID)
+		Expect(fake.Deleted).To(Equal([]sender.DeletedMessage{
+			{ChannelID: channelID, MessageID: parentID},
+			{ChannelID: channelID, MessageID: child1ID},
+		}))
+	})
+
+	It("deletes each child only once when deleteEmbed and OnMessageRemove race", func() {
+		children := []*cache.MessageInfo{
+			{ChannelID: channelID.String(), MessageID: child1ID.String()},
+			{ChannelID: channelID.String(), MessageID: child2ID.String()},
+		}
+		post.CacheResult(b.EmbedCache, authorID, channelID, parentID, children)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+			<-start
+			sendDeleteReaction(channelID, parentID)
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			OnMessageRemove(b)(&events.MessageDelete{
+				GenericMessage: &events.GenericMessage{
+					ChannelID: channelID,
+					MessageID: parentID,
+				},
+			})
+		}()
+
+		close(start)
+		wg.Wait()
+
+		counts := make(map[snowflake.ID]int)
+		for _, del := range fake.Deleted {
+			counts[del.MessageID]++
+		}
+
+		Expect(counts[child1ID]).To(Equal(1))
+		Expect(counts[child2ID]).To(Equal(1))
+		Expect(counts[parentID]).To(BeNumerically("<=", 1))
+	})
+
+	It("gives every DeleteMessage call a fresh per-call timeout derived from b.Context", func() {
+		var (
+			mu        sync.Mutex
+			deadlines []time.Time
+		)
+		hook := &deleteHookSender{
+			FakeSender: fake,
+			onDelete: func(delCtx context.Context, _, _ snowflake.ID) {
+				dl, ok := delCtx.Deadline()
+				Expect(ok).To(BeTrue())
+
+				mu.Lock()
+				deadlines = append(deadlines, dl)
+				mu.Unlock()
+
+				time.Sleep(5 * time.Millisecond)
+			},
+		}
+		b.Sender = hook
+		b.Context = nil
+
+		children := []*cache.MessageInfo{
+			{ChannelID: channelID.String(), MessageID: child1ID.String()},
+			{ChannelID: channelID.String(), MessageID: child2ID.String()},
+		}
+		post.CacheResult(b.EmbedCache, authorID, channelID, parentID, children)
+
+		sendDeleteReaction(channelID, parentID)
+
+		Expect(deadlines).To(HaveLen(3))
+		Expect(deadlines[1].After(deadlines[0])).To(BeTrue())
+		Expect(deadlines[2].After(deadlines[1])).To(BeTrue())
+
+		deadlines = nil
+		post.CacheResult(b.EmbedCache, authorID, channelID, parentID, children)
+		OnMessageRemove(b)(&events.MessageDelete{
+			GenericMessage: &events.GenericMessage{
+				ChannelID: channelID,
+				MessageID: parentID,
+			},
+		})
+
+		Expect(deadlines).To(HaveLen(2))
+		Expect(deadlines[1].After(deadlines[0])).To(BeTrue())
+	})
 })
+
+type deleteHookSender struct {
+	*sender.FakeSender
+	onDelete func(ctx context.Context, channelID, messageID snowflake.ID)
+}
+
+func (s *deleteHookSender) DeleteMessage(ctx context.Context, channelID, messageID snowflake.ID) error {
+	if s.onDelete != nil {
+		s.onDelete(ctx, channelID, messageID)
+	}
+
+	return s.FakeSender.DeleteMessage(ctx, channelID, messageID)
+}
+
+type customArtwork struct {
+	id     string
+	url    string
+	images int
+}
+
+func (a *customArtwork) StoreArtwork() *store.Artwork { return &store.Artwork{URL: a.url} }
+func (a *customArtwork) ID() string                   { return a.id }
+func (a *customArtwork) URL() string                  { return a.url }
+func (a *customArtwork) Len() int                     { return a.images }
+func (a *customArtwork) Render(context.Context) (artworks.Rendered, error) {
+	return artworks.Rendered{URL: a.url}, nil
+}
+
+type flexProvider struct {
+	key       string
+	matchFn   func(string) (string, bool)
+	findFn    func(context.Context, string) (artworks.Artwork, error)
+	findCalls int
+}
+
+func (p *flexProvider) Info() artworks.Info {
+	return artworks.Info{Key: p.key, Label: p.key}
+}
+
+func (p *flexProvider) Match(raw string) (string, bool) {
+	return p.matchFn(raw)
+}
+
+func (p *flexProvider) Find(ctx context.Context, id string) (artworks.Artwork, error) {
+	p.findCalls++
+
+	return p.findFn(ctx, id)
+}
 
 var _ = Describe("Bookmark add and remove reactions", func() {
 	const (
@@ -765,6 +936,285 @@ var _ = Describe("Bookmark add and remove reactions", func() {
 			},
 		})
 		Expect(st.deletedFavs).To(HaveLen(1))
+	})
+
+	It("extracts all content URLs and deduplicates embed and content duplicates in order", func() {
+		msg := &discord.Message{
+			Embeds: []discord.Embed{
+				{URL: "https://example.com/a"},
+				{URL: "https://example.com/a"},
+				{URL: "https://example.com/b"},
+			},
+			Content: "see https://example.com/b and https://example.com/c plus https://example.com/a and https://example.com/d",
+		}
+
+		Expect(extractMessageURLs(msg)).To(Equal([]string{
+			"https://example.com/a",
+			"https://example.com/b",
+			"https://example.com/c",
+			"https://example.com/d",
+		}))
+	})
+
+	It("falls back to provider key plus id for SourceKey and skips empty artworks when bookmarking", func() {
+		const (
+			emptyURL = "https://example.com/empty/1"
+			daInput  = "https://www.deviantart.com/artist/art/piece-12345"
+			daReturn = "https://www.deviantart.com/deviation/12345"
+		)
+
+		emptyProv := &flexProvider{
+			key: "empty",
+			matchFn: func(raw string) (string, bool) {
+				if raw == emptyURL {
+					return "1", true
+				}
+
+				return "", false
+			},
+			findFn: func(context.Context, string) (artworks.Artwork, error) {
+				return &customArtwork{id: "1", url: emptyURL, images: 0}, nil
+			},
+		}
+
+		daProv := &flexProvider{
+			key: "deviant",
+			matchFn: func(raw string) (string, bool) {
+				if raw == daInput {
+					return "12345", true
+				}
+
+				return "", false
+			},
+			findFn: func(context.Context, string) (artworks.Artwork, error) {
+				// Authorless fallback URL does not match daProv.Match, so b.SourceKey returns "".
+				return &customArtwork{id: "12345", url: daReturn, images: 1}, nil
+			},
+		}
+
+		b.ArtworkProviders = []artworks.Provider{emptyProv, daProv}
+
+		art, err := resolveBookmarkArtwork(context.Background(), b, []string{emptyURL, daInput})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(art).NotTo(BeNil())
+		Expect(art.SourceKey).To(Equal("deviant:12345"))
+		Expect(art.URL).To(Equal(daReturn))
+	})
+
+	It("makes zero GetUser or GetReactions REST calls when unbookmarking a non-artwork message", func() {
+		getUserCalled := false
+		getReactionsCalled := false
+		disgoClient, _ := gumitest.NewClient()
+		disgoClient.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.URL.Path == "/api/v10/channels/"+channelID.String()+"/messages/"+messageID.String():
+				return jsonResponse(req, map[string]any{
+					"id":         messageID.String(),
+					"channel_id": channelID.String(),
+					"content":    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+					"timestamp":  gumitest.Timestamp,
+					"author":     map[string]any{"id": userID.String(), "username": "alice"},
+					"reactions": []map[string]any{
+						{
+							"count":         2,
+							"count_details": map[string]any{"normal": 2, "burst": 0},
+							"emoji":         map[string]any{"name": "🤤"},
+						},
+					},
+				}), nil
+			case req.URL.Path == "/api/v10/users/"+userID.String():
+				getUserCalled = true
+				return jsonResponse(req, map[string]any{"id": userID.String(), "username": "alice", "bot": false}), nil
+			case strings.Contains(req.URL.Path, "/reactions/"):
+				getReactionsCalled = true
+				return jsonResponse(req, []map[string]any{}), nil
+			default:
+				return jsonResponse(req, make(map[string]any)), nil
+			}
+		})
+
+		gid := guildA
+		emoji := "💖"
+		OnReactionRemove(b)(&events.MessageReactionRemove{
+			GenericReaction: &events.GenericReaction{
+				GenericEvent: events.NewGenericEvent(disgoClient, 0, 0),
+				UserID:       userID,
+				ChannelID:    channelID,
+				MessageID:    messageID,
+				GuildID:      &gid,
+				Emoji:        discord.PartialEmoji{Name: &emoji},
+			},
+		})
+
+		Expect(getUserCalled).To(BeFalse())
+		Expect(getReactionsCalled).To(BeFalse())
+		Expect(st.deletedFavs).To(BeEmpty())
+	})
+
+	It("resolves Bluesky handle-vs-DID unbookmarks via ArtworkCache with zero API calls and falls back to Find on cache miss", func() {
+		const (
+			handleURL = "https://bsky.app/profile/alice.bsky.social/post/3abc"
+			didURL    = "https://bsky.app/profile/did:plc:xyz/post/3abc"
+			otherDID  = "https://bsky.app/profile/did:plc:other/post/999"
+		)
+
+		bskyProv := &flexProvider{
+			key: "bluesky",
+			matchFn: func(raw string) (string, bool) {
+				switch raw {
+				case handleURL:
+					return "alice.bsky.social:3abc", true
+				case didURL:
+					return "did:plc:xyz:3abc", true
+				case otherDID:
+					return "did:plc:other:999", true
+				default:
+					return "", false
+				}
+			},
+			findFn: func(context.Context, string) (artworks.Artwork, error) {
+				return &customArtwork{id: "did:plc:xyz:3abc", url: didURL, images: 1}, nil
+			},
+		}
+		b.ArtworkProviders = []artworks.Provider{bskyProv}
+		st.artworksByKey["bluesky:did:plc:xyz:3abc"] = &store.Artwork{ID: 55, URL: didURL, SourceKey: "bluesky:did:plc:xyz:3abc"}
+
+		// Cache hit: zero provider.Find calls.
+		b.ArtworkCache.Set("bluesky:alice.bsky.social:3abc", &customArtwork{id: "did:plc:xyz:3abc", url: didURL, images: 1})
+		found, err := findExistingArtwork(context.Background(), b, []string{handleURL})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).NotTo(BeNil())
+		Expect(found.ID).To(Equal(55))
+		Expect(bskyProv.findCalls).To(Equal(0))
+
+		// Cache miss on canonical DID URL: zero provider.Find calls.
+		b.ArtworkCache = cache.NewTTL[string, artworks.Artwork](5*time.Minute, 64)
+		found, err = findExistingArtwork(context.Background(), b, []string{otherDID})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeNil())
+		Expect(bskyProv.findCalls).To(Equal(0))
+
+		// Cache miss on Bluesky handle URL: falls back to provider.Find and finds DID artwork.
+		found, err = findExistingArtwork(context.Background(), b, []string{handleURL})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).NotTo(BeNil())
+		Expect(found.ID).To(Equal(55))
+		Expect(bskyProv.findCalls).To(Equal(1))
+	})
+
+	It("keeps bookmark when user removes burst reaction but still holds normal reaction of the same emoji", func() {
+		st.artworksByKey["stub:42"] = &store.Artwork{ID: 9, URL: artURL, SourceKey: "stub:42"}
+
+		disgoClient, _ := gumitest.NewClient()
+		disgoClient.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.URL.Path == "/api/v10/channels/"+channelID.String()+"/messages/"+messageID.String():
+				return jsonResponse(req, map[string]any{
+					"id":         messageID.String(),
+					"channel_id": channelID.String(),
+					"content":    artURL,
+					"timestamp":  gumitest.Timestamp,
+					"author":     map[string]any{"id": userID.String(), "username": "alice"},
+					"reactions": []map[string]any{
+						{
+							"count":         1,
+							"count_details": map[string]any{"normal": 1, "burst": 0},
+							"me":            false,
+							"emoji":         map[string]any{"name": "💖"},
+						},
+					},
+				}), nil
+			case req.URL.Path == "/api/v10/users/"+userID.String():
+				return jsonResponse(req, map[string]any{"id": userID.String(), "username": "alice", "bot": false}), nil
+			case strings.Contains(req.URL.Path, "/reactions/"):
+				Expect(req.URL.Query().Get("type")).To(Equal("0"))
+				return jsonResponse(req, []map[string]any{
+					{"id": userID.String(), "username": "alice"},
+				}), nil
+			default:
+				return jsonResponse(req, make(map[string]any)), nil
+			}
+		})
+
+		gid := guildA
+		emoji := "💖"
+		OnReactionRemove(b)(&events.MessageReactionRemove{
+			GenericReaction: &events.GenericReaction{
+				GenericEvent: events.NewGenericEvent(disgoClient, 0, 0),
+				UserID:       userID,
+				ChannelID:    channelID,
+				MessageID:    messageID,
+				GuildID:      &gid,
+				Emoji:        discord.PartialEmoji{Name: &emoji},
+				Burst:        true,
+			},
+		})
+
+		Expect(st.deletedFavs).To(BeEmpty())
+	})
+})
+
+var _ = Describe("Reaction crosspost URL pre-matching", func() {
+	It("returns early without loading user from store or REST when no URL matches a provider", func() {
+		const (
+			guildID   snowflake.ID = 1001
+			channelID snowflake.ID = 2001
+			messageID snowflake.ID = 3001
+			userID    snowflake.ID = 4001
+		)
+
+		st := newHandlerTestStore()
+		fake := sender.NewFake()
+		prov := &countingProvider{art: &reactionStubArtwork{id: "1", url: "https://example.com/art/1"}}
+
+		b := &bot.Bot{
+			Context:          context.Background(),
+			Log:              zap.NewNop().Sugar(),
+			Store:            st,
+			Reposts:          repost.NewMemory(),
+			EmbedCache:       cache.NewEmbedCache(),
+			ArtworkCache:     cache.NewTTL[string, artworks.Artwork](5*time.Minute, 64),
+			Sender:           fake,
+			ArtworkProviders: []artworks.Provider{prov},
+		}
+
+		getUserCalled := false
+		disgoClient, _ := gumitest.NewClient()
+		disgoClient.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/api/v10/channels/" + channelID.String() + "/messages/" + messageID.String():
+				return jsonResponse(req, map[string]any{
+					"id":         messageID.String(),
+					"channel_id": channelID.String(),
+					"content":    "watch https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+					"timestamp":  gumitest.Timestamp,
+					"author":     map[string]any{"id": userID.String(), "username": "alice"},
+				}), nil
+			case "/api/v10/users/" + userID.String():
+				getUserCalled = true
+				return jsonResponse(req, map[string]any{"id": userID.String(), "username": "alice", "bot": false}), nil
+			default:
+				return jsonResponse(req, make(map[string]any)), nil
+			}
+		})
+
+		gid := guildID
+		emoji := "📫"
+		OnReactionAdd(b)(&events.MessageReactionAdd{
+			GenericReaction: &events.GenericReaction{
+				GenericEvent: events.NewGenericEvent(disgoClient, 0, 0),
+				UserID:       userID,
+				ChannelID:    channelID,
+				MessageID:    messageID,
+				GuildID:      &gid,
+				Emoji:        discord.PartialEmoji{Name: &emoji},
+			},
+		})
+
+		Expect(getUserCalled).To(BeFalse())
+		Expect(st.userCalls).To(Equal(0))
+		Expect(prov.findCalls).To(Equal(0))
+		Expect(fake.Complex).To(BeEmpty())
 	})
 })
 

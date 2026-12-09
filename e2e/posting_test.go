@@ -577,6 +577,17 @@ var _ = Describe("Reposts", func() {
 	})
 })
 
+// xpostPair picks an allowed (source, target) direction so an NSFW test
+// channel does not target an SFW one.
+func xpostPair(ctx context.Context, h *harness) (src, dst snowflake.ID) {
+	src, dst = h.cfg.channelID, h.cfg.xpostChannelID
+	if h.sender.ChannelNSFW(ctx, src) && !h.sender.ChannelNSFW(ctx, dst) {
+		return dst, src
+	}
+
+	return src, dst
+}
+
 var _ = Describe("Crossposts", func() {
 	It("credits the original author", func() {
 		h := e2eHarness
@@ -588,13 +599,14 @@ var _ = Describe("Crossposts", func() {
 		ctx := context.Background()
 		Expect(h.ensureGuild(ctx, baselineGuild)).To(Succeed())
 
+		src, dst := xpostPair(ctx, h)
 		group := fmt.Sprintf("e2e-%d", time.Now().UnixNano())
 
-		_, err := h.store.CreateCrosspostGroup(ctx, h.userID.String(), &store.Group{Name: group, Parent: h.cfg.channelID.String()})
+		_, err := h.store.CreateCrosspostGroup(ctx, h.userID.String(), &store.Group{Name: group, Parent: src.String()})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { _, _ = h.store.DeleteCrosspostGroup(ctx, h.userID.String(), group) })
 
-		_, err = h.store.AddCrosspostChannel(ctx, h.userID.String(), group, h.cfg.xpostChannelID.String())
+		_, err = h.store.AddCrosspostChannel(ctx, h.userID.String(), group, dst.String())
 		Expect(err).NotTo(HaveOccurred())
 
 		detector := newDetector()
@@ -603,9 +615,9 @@ var _ = Describe("Crossposts", func() {
 
 		stub.add(artURL, "x", &stubArtwork{previews: []string{"https://example.com/x.png"}})
 
-		seed := seedChannel(h, h.cfg.channelID, "xpost")
+		seed := seedChannel(h, src, "xpost")
 
-		sent, err := h.newPoster(stub, detector, nil).Send(ctx, h.newRun(h.cfg.channelID, seed.ID, artURL))
+		sent, err := h.newPoster(stub, detector, nil).Send(ctx, h.newRun(src, seed.ID, artURL))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sent).NotTo(BeEmpty())
 		DeferCleanup(func() {
@@ -627,9 +639,9 @@ var _ = Describe("Crossposts", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			switch msg.ChannelID {
-			case h.cfg.channelID:
+			case src:
 				mainMsg = msg
-			case h.cfg.xpostChannelID:
+			case dst:
 				xpostMsg = msg
 			}
 		}
@@ -640,6 +652,49 @@ var _ = Describe("Crossposts", func() {
 		Expect(xpostMsg.Embeds).NotTo(BeEmpty())
 		Expect(xpostMsg.Embeds[0].Author).NotTo(BeNil())
 		Expect(xpostMsg.Embeds[0].Author.Name).To(Equal(messages.CrosspostBy("e2e")))
+	})
+
+	It("blocks crossposts from NSFW channels to SFW channels", func() {
+		h := e2eHarness
+
+		if !h.cfg.hasXpost() {
+			Skip("set E2E_XPOST_CHANNEL_ID to enable the crosspost spec")
+		}
+
+		ctx := context.Background()
+		nsfwCh, sfwCh := h.cfg.channelID, h.cfg.xpostChannelID
+		if !h.sender.ChannelNSFW(ctx, nsfwCh) || h.sender.ChannelNSFW(ctx, sfwCh) {
+			nsfwCh, sfwCh = sfwCh, nsfwCh
+		}
+		if !h.sender.ChannelNSFW(ctx, nsfwCh) || h.sender.ChannelNSFW(ctx, sfwCh) {
+			Skip("requires one NSFW channel and one SFW channel")
+		}
+
+		Expect(h.ensureGuild(ctx, baselineGuild)).To(Succeed())
+
+		group := fmt.Sprintf("e2e-nsfw-%d", time.Now().UnixNano())
+		_, err := h.store.CreateCrosspostGroup(ctx, h.userID.String(), &store.Group{Name: group, Parent: nsfwCh.String()})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _, _ = h.store.DeleteCrosspostGroup(ctx, h.userID.String(), group) })
+
+		_, err = h.store.AddCrosspostChannel(ctx, h.userID.String(), group, sfwCh.String())
+		Expect(err).NotTo(HaveOccurred())
+
+		detector := newDetector()
+		stub := newStubProvider()
+		artURL := uniqueURL("xpost-nsfw")
+		stub.add(artURL, "x", &stubArtwork{previews: []string{"https://example.com/x.png"}})
+
+		seed := seedChannel(h, nsfwCh, "xpost-nsfw")
+		sent, err := h.newPoster(stub, detector, nil).Send(ctx, h.newRun(nsfwCh, seed.ID, artURL))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sent).To(HaveLen(1))
+		DeferCleanup(func() {
+			for _, info := range sent {
+				h.deleteAll(parseID(info.ChannelID), parseID(info.MessageID))
+			}
+		})
+		Expect(sent[0].ChannelID).To(Equal(nsfwCh.String()))
 	})
 })
 
@@ -900,26 +955,27 @@ var _ = Describe("Share command", func() {
 
 		stub.add(artURL, "cpex", &stubArtwork{previews: []string{"https://example.com/x.png"}})
 
+		src, dst := xpostPair(ctx, h)
 		group := fmt.Sprintf("e2e-cmd-%d", time.Now().UnixNano())
 
-		_, err := h.store.CreateCrosspostGroup(ctx, h.userID.String(), &store.Group{Name: group, Parent: h.cfg.channelID.String()})
+		_, err := h.store.CreateCrosspostGroup(ctx, h.userID.String(), &store.Group{Name: group, Parent: src.String()})
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(func() { _, _ = h.store.DeleteCrosspostGroup(ctx, h.userID.String(), group) })
 
-		_, err = h.store.AddCrosspostChannel(ctx, h.userID.String(), group, h.cfg.xpostChannelID.String())
+		_, err = h.store.AddCrosspostChannel(ctx, h.userID.String(), group, dst.String())
 		Expect(err).NotTo(HaveOccurred())
 
 		var captured error
 		b := newCommandBot(h, stub, &captured)
-		seed := seedChannel(h, h.cfg.channelID, "share-cpex")
-		before := newestMessageID(h, h.cfg.xpostChannelID)
+		seed := seedChannel(h, src, "share-cpex")
+		before := newestMessageID(h, dst)
 
-		invokeCommand(b, h, h.userID, h.cfg.channelID, seed.ID,
-			"bt!crosspostexclude "+artURL+" "+discord.ChannelMention(h.cfg.xpostChannelID))
+		invokeCommand(b, h, h.userID, src, seed.ID,
+			"bt!crosspostexclude "+artURL+" "+discord.ChannelMention(dst))
 
 		Expect(captured).NotTo(HaveOccurred())
-		Expect(embedImagesAfter(h, h.cfg.channelID, seed.ID)).To(ContainElement("https://example.com/x.png"))
-		Expect(newestMessageID(h, h.cfg.xpostChannelID)).To(Equal(before))
-		cleanupAfter(h, h.cfg.channelID, seed.ID)
+		Expect(embedImagesAfter(h, src, seed.ID)).To(ContainElement("https://example.com/x.png"))
+		Expect(newestMessageID(h, dst)).To(Equal(before))
+		cleanupAfter(h, src, seed.ID)
 	})
 })

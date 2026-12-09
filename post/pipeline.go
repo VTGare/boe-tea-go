@@ -36,6 +36,10 @@ type fetchResults struct {
 	originTwitter bool
 }
 
+func (f fetchResults) empty() bool {
+	return len(f.items) == 0 && len(f.reposts) == 0 && len(f.toRecord) == 0
+}
+
 type fetchJob struct {
 	url       string
 	id        string
@@ -59,6 +63,10 @@ type fetchSlot struct {
 // fetch looks up every URL, keeping input order. Reposts are checked here
 // and recorded after delivery succeeds.
 func (r *Poster) fetch(ctx context.Context, guild *store.Guild, channelID snowflake.ID, urls []string, opts runOpts) (fetchResults, error) {
+	if err := ctx.Err(); err != nil {
+		return fetchResults{}, err
+	}
+
 	log := r.log.With(
 		"guild_id", guild.ID,
 		"channel_id", channelID,
@@ -251,6 +259,10 @@ func (r *Poster) doFetch(ctx context.Context, guild *store.Guild, channelID snow
 }
 
 func (r *Poster) getOrFetch(ctx context.Context, provider artworks.Provider, id string) (artworks.Artwork, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	key := provider.Info().Key + ":" + id
 
 	if r.deps.ArtworkCache != nil {
@@ -342,6 +354,13 @@ func (r *Poster) deliver(ctx context.Context, guild *store.Guild, channelID snow
 				continue
 			}
 
+			if err := ctx.Err(); err != nil {
+				errs = append(errs, err)
+				res.pages = pages
+
+				return res, errors.Join(errs...)
+			}
+
 			msg, err := r.deps.Sender.SendComplex(ctx, channelID, *message)
 			if err != nil {
 				if errors.Is(err, sender.ErrSkipped) {
@@ -355,6 +374,11 @@ func (r *Poster) deliver(ctx context.Context, guild *store.Guild, channelID snow
 				}
 
 				errs = append(errs, &Error{Kind: classify(err), Cause: err})
+				if ctx.Err() != nil {
+					res.pages = pages
+
+					return res, errors.Join(errs...)
+				}
 
 				continue
 			}
@@ -586,15 +610,19 @@ func (r *Poster) finalize(ctx context.Context, guild *store.Guild, channelID sno
 
 	if reactOrigin {
 		if err := r.addBookmarkReactions(ctx, run.ChannelID, run.MessageID); err != nil {
-			if dgoutils.IsForbidden(err) {
+			switch {
+			case dgoutils.IsReactionBlocked(err):
+				// The author blocked the bot. Reactions on the bot's own pages still work.
+				r.log.With("channel_id", run.ChannelID, "message_id", run.MessageID).Debug("origin reaction blocked by author")
+			case dgoutils.IsForbidden(err):
 				r.log.With("channel_id", run.ChannelID, "error", err).Debug("stopping reactions after 403")
 
 				return nil
+			default:
+				r.log.With("error", err).Debug("failed to add bookmark reactions")
+
+				errs = append(errs, fmt.Errorf("failed to add bookmark reactions: %w", err))
 			}
-
-			r.log.With("error", err).Debug("failed to add bookmark reactions")
-
-			errs = append(errs, fmt.Errorf("failed to add bookmark reactions: %w", err))
 		}
 	}
 
@@ -634,7 +662,7 @@ func (r *Poster) canReact(ctx context.Context, guild *store.Guild, channelID sno
 		ctx,
 		dgoutils.ParseID(guild.ID),
 		channelID,
-		discord.PermissionViewChannel|discord.PermissionAddReactions,
+		discord.PermissionViewChannel|discord.PermissionReadMessageHistory|discord.PermissionAddReactions,
 	)
 	if !ok && err == nil {
 		r.log.With("guild_id", guild.ID, "channel_id", channelID).Debug("skipping reactions, missing add-reactions permission")
@@ -655,6 +683,10 @@ func (r *Poster) reactToPages(ctx context.Context, pages []sentPage) []error {
 	for _, page := range pages {
 		if page.msg == nil || page.embedURL == "" {
 			continue
+		}
+
+		if ctx.Err() != nil {
+			break
 		}
 
 		if err := r.addBookmarkReactions(ctx, page.msg.ChannelID, page.msg.ID); err != nil {
@@ -760,9 +792,15 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 		log.With("error", err).Error("failed to fetch artworks")
 
 		errs = append(errs, fmt.Errorf("failed to fetch artworks: %w", err))
+		if ctx.Err() != nil && fetched.empty() {
+			return crossSlot{err: errors.Join(errs...)}
+		}
 	}
 
-	delivered, err := r.deliver(ctx, guild, channelID, fetched.items, run, opts)
+	writeCtx, cancelWrite := r.writeContext(ctx)
+	defer cancelWrite()
+
+	delivered, err := r.deliver(writeCtx, guild, channelID, fetched.items, run, opts)
 	if err != nil {
 		if _, ok := errors.AsType[*renderError](err); ok {
 			log.With("error", err).Error("failed to render artworks")
@@ -777,9 +815,9 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 		errs = append(errs, err)
 	}
 
-	r.recordReposts(ctx, guild, channelID, run, opts, fetched, delivered)
+	r.recordReposts(writeCtx, guild, channelID, run, opts, fetched, delivered)
 
-	if err := r.finalize(ctx, guild, channelID, run, delivered.pages, fetched, opts); err != nil {
+	if err := r.finalize(writeCtx, guild, channelID, run, delivered.pages, fetched, opts); err != nil {
 		errs = append(errs, err)
 	}
 

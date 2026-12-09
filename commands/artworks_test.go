@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/boe-tea-go/bot"
@@ -477,5 +478,50 @@ var _ = Describe("slash /share embed caching", func() {
 			Expect(child.IsParent).To(BeFalse())
 			Expect(child.AuthorID).To(Equal(nextUID.String()))
 		}
+	})
+
+	It("uses a fresh 5s timeout derived from ctx.Context() for GetInteractionResponse", func() {
+		var (
+			gotDeadline bool
+			remaining   time.Duration
+		)
+
+		client.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/messages/@original") {
+				if dl, ok := req.Context().Deadline(); ok {
+					gotDeadline = true
+					remaining = time.Until(dl)
+				}
+
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     http.StatusText(http.StatusOK),
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"id":"` + ackMsgID.String() + `","channel_id":"` + channelID.String() + `"}`,
+					)),
+					Request: req,
+				}, nil
+			}
+
+			return rec.RoundTrip(req)
+		})
+
+		nextUID++
+		inter := gumitest.Command(nextUID, "share", gumitest.String("url", artURL)).
+			InGuild(guildID, channelID)
+		inter.Payload()["id"] = "999999"
+		ev := inter.Event(client)
+
+		router.HandleInteraction(ev)
+
+		Expect(lastErr).NotTo(HaveOccurred())
+		Expect(gotDeadline).To(BeTrue())
+		Expect(remaining).To(BeNumerically(">", 0))
+		Expect(remaining).To(BeNumerically("<=", 6*time.Second))
+
+		parent, ok := ec.Get(channelID.String(), ackMsgID.String())
+		Expect(ok).To(BeTrue())
+		Expect(parent.IsParent).To(BeTrue())
 	})
 })

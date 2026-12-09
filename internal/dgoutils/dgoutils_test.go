@@ -114,10 +114,54 @@ var _ = Describe("IsNotFound", func() {
 		Expect(dgoutils.IsNotFound(fmt.Errorf("delete failed: %w", notFound))).To(BeTrue())
 	})
 
-	It("returns false for other statuses, nil responses, and non-rest errors", func() {
+	It("returns false for other statuses, nil responses, non-rest errors, and typed-nil rest errors", func() {
+		var typedNil *rest.Error
+
 		Expect(dgoutils.IsNotFound(&rest.Error{Response: &http.Response{StatusCode: http.StatusForbidden}})).To(BeFalse())
 		Expect(dgoutils.IsNotFound(&rest.Error{})).To(BeFalse())
 		Expect(dgoutils.IsNotFound(errors.New("boom"))).To(BeFalse())
 		Expect(dgoutils.IsNotFound(nil)).To(BeFalse())
+		Expect(dgoutils.IsNotFound(typedNil)).To(BeFalse())
+		Expect(dgoutils.IsNotFound(fmt.Errorf("wrapped: %w", typedNil))).To(BeFalse())
+	})
+})
+
+var _ = Describe("IsForbidden", func() {
+	It("returns true for 403 rest errors, including wrapped ones", func() {
+		forbidden := &rest.Error{Response: &http.Response{StatusCode: http.StatusForbidden}}
+
+		Expect(dgoutils.IsForbidden(forbidden)).To(BeTrue())
+		Expect(dgoutils.IsForbidden(fmt.Errorf("send failed: %w", forbidden))).To(BeTrue())
+	})
+
+	It("returns false for other statuses, nil responses, non-rest errors, and typed-nil rest errors", func() {
+		var typedNil *rest.Error
+
+		Expect(dgoutils.IsForbidden(&rest.Error{Response: &http.Response{StatusCode: http.StatusNotFound}})).To(BeFalse())
+		Expect(dgoutils.IsForbidden(&rest.Error{})).To(BeFalse())
+		Expect(dgoutils.IsForbidden(errors.New("boom"))).To(BeFalse())
+		Expect(dgoutils.IsForbidden(nil)).To(BeFalse())
+		Expect(dgoutils.IsForbidden(typedNil)).To(BeFalse())
+		Expect(dgoutils.IsForbidden(fmt.Errorf("wrapped: %w", typedNil))).To(BeFalse())
+	})
+})
+
+var _ = Describe("IsReactionBlocked", func() {
+	It("returns true for code 90001 rest errors, including wrapped ones", func() {
+		blocked := &rest.Error{Code: rest.JSONErrorCodeReactionBlocked}
+
+		Expect(dgoutils.IsReactionBlocked(blocked)).To(BeTrue())
+		Expect(dgoutils.IsReactionBlocked(fmt.Errorf("react failed: %w", blocked))).To(BeTrue())
+	})
+
+	It("returns false for other codes, non-rest errors, and typed-nil rest errors", func() {
+		var typedNil *rest.Error
+
+		Expect(dgoutils.IsReactionBlocked(&rest.Error{Code: rest.JSONErrorCode(50013)})).To(BeFalse())
+		Expect(dgoutils.IsReactionBlocked(&rest.Error{})).To(BeFalse())
+		Expect(dgoutils.IsReactionBlocked(errors.New("boom"))).To(BeFalse())
+		Expect(dgoutils.IsReactionBlocked(nil)).To(BeFalse())
+		Expect(dgoutils.IsReactionBlocked(typedNil)).To(BeFalse())
+		Expect(dgoutils.IsReactionBlocked(fmt.Errorf("wrapped: %w", typedNil))).To(BeFalse())
 	})
 })

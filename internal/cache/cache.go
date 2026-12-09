@@ -49,6 +49,16 @@ func (ec *EmbedCache) Remove(channelID, messageID string) bool {
 	return ec.cache.Delete(ec.makeKey(channelID, messageID))
 }
 
+func (ec *EmbedCache) Take(channelID, messageID string) (*CachedPost, bool) {
+	return ec.cache.Take(ec.makeKey(channelID, messageID))
+}
+
+func (ec *EmbedCache) TakeForAuthor(channelID, messageID, authorID string) (*CachedPost, bool) {
+	return ec.cache.TakeIf(ec.makeKey(channelID, messageID), func(post *CachedPost) bool {
+		return post != nil && post.AuthorID == authorID
+	})
+}
+
 func NewEmbedCache() *EmbedCache {
 	return &EmbedCache{
 		cache: NewTTL[string, *CachedPost](embedCacheTTL, embedCacheMaxEntries),

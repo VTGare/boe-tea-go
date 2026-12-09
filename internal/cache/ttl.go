@@ -112,6 +112,36 @@ func (c *TTL[K, V]) Delete(key K) bool {
 	return true
 }
 
+func (c *TTL[K, V]) Take(key K) (V, bool) {
+	return c.TakeIf(key, nil)
+}
+
+func (c *TTL[K, V]) TakeIf(key K, match func(V) bool) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	elem, ok := c.items[key]
+	if !ok {
+		var zero V
+		return zero, false
+	}
+
+	entry := elem.Value.(*ttlEntry[K, V])
+	if !entry.expiresAt.IsZero() && !c.now().Before(entry.expiresAt) {
+		c.removeElement(elem)
+		var zero V
+		return zero, false
+	}
+
+	if match != nil && !match(entry.val) {
+		var zero V
+		return zero, false
+	}
+
+	c.removeElement(elem)
+	return entry.val, true
+}
+
 func (c *TTL[K, V]) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

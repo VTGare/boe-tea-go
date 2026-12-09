@@ -174,6 +174,65 @@ var _ = Describe("TTL", func() {
 		_, ok = bounded.Get(0)
 		Expect(ok).To(BeFalse())
 	})
+
+	It("takes live entries once and evicts expired entries", func() {
+		c.Set("live", 42)
+		v, ok := c.Take("live")
+		Expect(ok).To(BeTrue())
+		Expect(v).To(Equal(42))
+		Expect(c.Len()).To(Equal(0))
+
+		_, ok = c.Take("live")
+		Expect(ok).To(BeFalse())
+
+		_, ok = c.Take("missing")
+		Expect(ok).To(BeFalse())
+
+		c.Set("stale", 7)
+		now = now.Add(10 * time.Second)
+		v, ok = c.Take("stale")
+		Expect(ok).To(BeFalse())
+		Expect(v).To(Equal(0))
+		Expect(c.Len()).To(Equal(0))
+	})
+
+	It("takes conditionally with TakeIf and preserves non-matching entries", func() {
+		c.Set("a", 10)
+
+		v, ok := c.TakeIf("a", func(val int) bool { return val == 99 })
+		Expect(ok).To(BeFalse())
+		Expect(v).To(Equal(0))
+		Expect(c.Len()).To(Equal(1))
+
+		got, ok := c.Get("a")
+		Expect(ok).To(BeTrue())
+		Expect(got).To(Equal(10))
+
+		v, ok = c.TakeIf("a", func(val int) bool { return val == 10 })
+		Expect(ok).To(BeTrue())
+		Expect(v).To(Equal(10))
+		Expect(c.Len()).To(Equal(0))
+
+		_, ok = c.Get("a")
+		Expect(ok).To(BeFalse())
+	})
+
+	It("evicts expired entries on TakeIf without invoking the predicate", func() {
+		c.Set("stale", 5)
+		now = now.Add(10 * time.Second)
+
+		called := false
+		v, ok := c.TakeIf("stale", func(int) bool {
+			called = true
+
+			return true
+		})
+
+		Expect(ok).To(BeFalse())
+		Expect(v).To(Equal(0))
+		Expect(called).To(BeFalse())
+		Expect(c.Len()).To(Equal(0))
+	})
 })
 
 var _ = Describe("EmbedCache", func() {
@@ -189,5 +248,42 @@ var _ = Describe("EmbedCache", func() {
 
 		Expect(ec.Remove("c1", "m1")).To(BeTrue())
 		Expect(ec.Remove("c1", "m1")).To(BeFalse())
+	})
+
+	It("claims cached posts once with Take", func() {
+		ec := NewEmbedCache()
+		ec.Set("u1", "c1", "m1", true, &MessageInfo{ChannelID: "c1", MessageID: "m2"})
+
+		post, ok := ec.Take("c1", "m1")
+		Expect(ok).To(BeTrue())
+		Expect(post.AuthorID).To(Equal("u1"))
+
+		_, ok = ec.Take("c1", "m1")
+		Expect(ok).To(BeFalse())
+
+		_, ok = ec.Get("c1", "m1")
+		Expect(ok).To(BeFalse())
+	})
+
+	It("claims cached posts only for the matching author with TakeForAuthor", func() {
+		ec := NewEmbedCache()
+		ec.Set("u1", "c1", "m1", true, &MessageInfo{ChannelID: "c1", MessageID: "m2"})
+
+		post, ok := ec.TakeForAuthor("c1", "m1", "other")
+		Expect(ok).To(BeFalse())
+		Expect(post).To(BeNil())
+
+		// Non-author attempt leaves the entry intact.
+		stillThere, ok := ec.Get("c1", "m1")
+		Expect(ok).To(BeTrue())
+		Expect(stillThere.AuthorID).To(Equal("u1"))
+
+		post, ok = ec.TakeForAuthor("c1", "m1", "u1")
+		Expect(ok).To(BeTrue())
+		Expect(post.AuthorID).To(Equal("u1"))
+
+		post, ok = ec.TakeForAuthor("c1", "m1", "u1")
+		Expect(ok).To(BeFalse())
+		Expect(post).To(BeNil())
 	})
 })
