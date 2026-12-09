@@ -19,7 +19,6 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
-	goCache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -173,7 +172,7 @@ var _ = Describe("OnReactionAdd crosspost cache isolation", func() {
 			Store:            st,
 			Reposts:          repost.NewMemory(),
 			EmbedCache:       cache.NewEmbedCache(),
-			ArtworkCache:     goCache.New(5*time.Minute, 10*time.Minute),
+			ArtworkCache:     cache.NewTTL[string, artworks.Artwork](5*time.Minute, 1024),
 			Sender:           fake,
 			ArtworkProviders: []artworks.Provider{&reactionStubProvider{art: &reactionStubArtwork{id: "1", url: artURL}}},
 		}

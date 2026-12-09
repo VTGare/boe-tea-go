@@ -30,49 +30,49 @@ type GuildStore interface {
 
 // Guild is one server's settings.
 type Guild struct {
-	ID     string `json:"id" bson:"guild_id"`
-	Prefix string `json:"prefix" bson:"prefix"`
+	ID     string `json:"id"`
+	Prefix string `json:"prefix"`
 
-	Posting Posting `json:"posting" bson:"posting"`
-	Repost  Repost  `json:"repost" bson:"repost"`
+	Posting Posting `json:"posting"`
+	Repost  Repost  `json:"repost"`
 
 	// DisabledProviders lists the keys (artworks.Info.Key) of turned-off
 	// artwork sources. Everything else is on.
-	DisabledProviders []string `json:"disabled_providers" bson:"disabled_providers"`
+	DisabledProviders []string `json:"disabled_providers"`
 
 	// ArtChannels restricts posting to these channels. Empty means all.
-	ArtChannels []string `json:"art_channels" bson:"art_channels"`
+	ArtChannels []string `json:"art_channels"`
 
-	CreatedAt time.Time `json:"created_at" bson:"created_at"`
-	UpdatedAt time.Time `json:"updated_at" bson:"updated_at"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Posting controls how artwork posts look.
 type Posting struct {
 	// Limit caps the images per post.
-	Limit int `json:"limit" bson:"limit"`
+	Limit int `json:"limit"`
 
-	Tags      bool `json:"tags" bson:"tags"`
-	Reactions bool `json:"reactions" bson:"reactions"`
-	Crosspost bool `json:"crosspost" bson:"crosspost"`
+	Tags      bool `json:"tags"`
+	Reactions bool `json:"reactions"`
+	Crosspost bool `json:"crosspost"`
 
 	// SkipFirstTweet drops a tweet's first image, which Discord already
 	// previews.
-	SkipFirstTweet bool `json:"skip_first_tweet" bson:"skip_first_tweet"`
+	SkipFirstTweet bool `json:"skip_first_tweet"`
 
 	// Quotes adds a random quote to post footers; NSFWQuotes allows NSFW
 	// ones among them.
-	Quotes     bool `json:"quotes" bson:"quotes"`
-	NSFWQuotes bool `json:"nsfw_quotes" bson:"nsfw_quotes"`
+	Quotes     bool `json:"quotes"`
+	NSFWQuotes bool `json:"nsfw_quotes"`
 }
 
 // Repost controls repost detection.
 type Repost struct {
-	Mode  RepostMode  `json:"mode" bson:"mode"`
-	Scope RepostScope `json:"scope" bson:"scope"`
+	Mode  RepostMode  `json:"mode"`
+	Scope RepostScope `json:"scope"`
 
 	// TTL is how long a posted link counts towards reposts.
-	TTL time.Duration `json:"ttl" bson:"ttl"`
+	TTL time.Duration `json:"ttl"`
 }
 
 type RepostMode string

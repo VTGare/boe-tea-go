@@ -18,7 +18,6 @@ import (
 	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
-	"github.com/julien040/go-ternary"
 )
 
 var (
@@ -166,11 +165,12 @@ func sauceNAOEmbeds(sauces []*sengoku.Sauce) []discord.Embed {
 			fmt.Fprintf(&titleBuilder, "[%v/%v] ", index+1, l)
 		}
 
-		titleBuilder.WriteString(ternary.If(
-			source.Title == "",
-			"No title",
-			source.Title,
-		))
+		title := source.Title
+		if title == "" {
+			title = "No title"
+		}
+
+		titleBuilder.WriteString(title)
 
 		eb.Title(titleBuilder.String())
 		if source.Author != nil {

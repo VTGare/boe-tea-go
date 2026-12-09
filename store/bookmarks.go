@@ -13,10 +13,10 @@ type BookmarkStore interface {
 }
 
 type Bookmark struct {
-	UserID    string    `json:"user_id,omitempty" bson:"user_id"`
-	ArtworkID int       `json:"artwork_id,omitempty" bson:"artwork_id"`
-	NSFW      bool      `json:"nsfw,omitempty" bson:"nsfw"`
-	CreatedAt time.Time `json:"created_at,omitempty" bson:"created_at"`
+	UserID    string    `json:"user_id,omitempty"`
+	ArtworkID int       `json:"artwork_id,omitempty"`
+	NSFW      bool      `json:"nsfw,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
 }
 
 type BookmarkListOptions struct {

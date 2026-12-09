@@ -38,6 +38,10 @@ func (g *guildStore) Guild(ctx context.Context, id string) (*store.Guild, error)
 }
 
 func (g *guildStore) CreateGuild(ctx context.Context, id string) (*store.Guild, error) {
+	if id == "" {
+		return nil, store.ErrGuildNotFound
+	}
+
 	guild := store.DefaultGuild(id)
 	args := append(append([]any{guild.ID}, settingValues(guild)...), guild.CreatedAt, guild.UpdatedAt)
 
@@ -52,6 +56,10 @@ func (g *guildStore) CreateGuild(ctx context.Context, id string) (*store.Guild, 
 }
 
 func (g *guildStore) UpdateGuild(ctx context.Context, guild *store.Guild) (*store.Guild, error) {
+	if guild == nil || guild.ID == "" {
+		return nil, store.ErrGuildNotFound
+	}
+
 	guild.UpdatedAt = time.Now().UTC()
 	args := append(append([]any{guild.ID}, settingValues(guild)...), guild.UpdatedAt)
 

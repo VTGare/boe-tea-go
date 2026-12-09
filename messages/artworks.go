@@ -11,15 +11,6 @@ func ErrArtworkNotFound(arg string) error {
 	)
 }
 
-func ErrSearchArtworksNoResults(query string) error {
-	return newUserError(
-		fmt.Sprintf(
-			"No artworks were found using `%v` query.",
-			query,
-		),
-	)
-}
-
 func ErrLimitTooHigh(limit int64) error {
 	return newUserError(
 		fmt.Sprintf(

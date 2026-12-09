@@ -55,9 +55,10 @@ Please use `bt!help` command for documentation. Complete documentation is planne
         "author_id": "Your Discord user ID. Gives access to developer commands.",
         "dev_guild_id": "Dev server ID for instant slash-command registration. Empty means global."
     },
-    "mongo": {
-        "uri": "mongodb://localhost:27017",
-        "default_db": "boe-tea"
+    "store": {
+        "postgres": {
+            "dsn": "postgres://user:password@localhost:5432/boetea?sslmode=disable"
+        }
     },
     "pixiv": {
         "auth_token": "Pixiv auth token. Refer to https://gist.github.com/upbit/6edda27cb1644e94183291109b8a5fde to acquire.",
@@ -87,9 +88,7 @@ Every setting can also come from a `BOETEA_*` environment variable, which wins o
 | `BOETEA_DISCORD_TOKEN` | `discord.token` |
 | `BOETEA_DISCORD_AUTHOR_ID` | `discord.author_id` |
 | `BOETEA_DISCORD_DEV_GUILD_ID` | `discord.dev_guild_id` |
-| `BOETEA_STORE_BACKEND` | `store.backend` (`mongo` or `postgres`) |
 | `BOETEA_POSTGRES_DSN` | `store.postgres.dsn` |
-| `BOETEA_MONGO_URI`, `BOETEA_MONGO_DATABASE` | `mongo.uri`, `mongo.default_db` |
 | `BOETEA_PIXIV_AUTH_TOKEN`, `BOETEA_PIXIV_REFRESH_TOKEN`, `BOETEA_PIXIV_PROXY_HOST` | `pixiv.*` |
 | `BOETEA_SAUCENAO_KEY` | `saucenao` |
 | `BOETEA_SENTRY_DSN` | `sentry` |

@@ -15,7 +15,6 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
-	goCache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 )
@@ -38,7 +37,7 @@ type Deps struct {
 	Match func(url string) (string, artworks.Provider)
 
 	Reposts      repost.Store
-	ArtworkCache *goCache.Cache
+	ArtworkCache *cache.TTL[string, artworks.Artwork]
 
 	Sender sender.Sender
 

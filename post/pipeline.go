@@ -243,10 +243,8 @@ func (r *Poster) getOrFetch(provider artworks.Provider, id string) (artworks.Art
 	key := fmt.Sprintf("%T:%v", provider, id)
 
 	if r.deps.ArtworkCache != nil {
-		if cached, ok := r.deps.ArtworkCache.Get(key); ok {
-			if artwork, ok := cached.(artworks.Artwork); ok && artwork != nil {
-				return artwork, nil
-			}
+		if cached, ok := r.deps.ArtworkCache.Get(key); ok && cached != nil {
+			return cached, nil
 		}
 	}
 
@@ -256,7 +254,7 @@ func (r *Poster) getOrFetch(provider artworks.Provider, id string) (artworks.Art
 	}
 
 	if r.deps.ArtworkCache != nil {
-		r.deps.ArtworkCache.Set(key, artwork, 0)
+		r.deps.ArtworkCache.Set(key, artwork)
 	}
 
 	return artwork, nil

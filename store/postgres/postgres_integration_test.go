@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/VTGare/boe-tea-go/store"
@@ -17,11 +18,18 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-var testStore store.Store
+var (
+	testStore     store.Store
+	statefulStore store.Store
+)
 
-func init() {
+var _ = Describe("Postgres", func() {
 	conformance.Specs(func() store.Store { return testStore })
-}
+})
+
+var _ = Describe("StatefulStore over Postgres", func() {
+	conformance.Specs(func() store.Store { return statefulStore })
+})
 
 func dsn() string {
 	if dsn := os.Getenv("POSTGRES_DSN"); dsn != "" {
@@ -50,6 +58,8 @@ var _ = BeforeEach(func() {
 	_, err := ps.pool.Exec(context.Background(),
 		`TRUNCATE reposts, bookmarks, user_groups, users, artworks, guilds RESTART IDENTITY CASCADE`)
 	Expect(err).NotTo(HaveOccurred())
+
+	statefulStore = store.NewStatefulStore(testStore)
 })
 
 var _ = Describe("Guilds", func() {
@@ -106,20 +116,23 @@ var _ = Describe("Guilds", func() {
 		Expect(g.ArtChannels).To(Equal([]string{"c9", "c5", "c3"}))
 	})
 
-	It("returns the DM guild for empty IDs and errors on missing guilds", func() {
+	It("returns the DM guild for empty IDs and errors on missing or empty-ID guild writes", func() {
 		dm, err := testStore.Guild(ctx, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(dm.Posting.Limit).To(Equal(100))
 
+		_, err = testStore.CreateGuild(ctx, "")
+		Expect(err).To(MatchError(store.ErrGuildNotFound))
+
 		_, err = testStore.UpdateGuild(ctx, store.DefaultGuild("missing-it"))
-		Expect(err).To(HaveOccurred())
+		Expect(err).To(MatchError(store.ErrGuildNotFound))
 	})
 })
 
 var _ = Describe("Users and crossposts", func() {
 	ctx := context.Background()
 
-	It("auto-creates users and rejects duplicates", func() {
+	It("auto-creates users, rejects duplicates and reports missing updates", func() {
 		u, err := testStore.User(ctx, "u-it")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(u.ID).To(Equal("u-it"))
@@ -128,6 +141,15 @@ var _ = Describe("Users and crossposts", func() {
 		Expect(err).NotTo(HaveOccurred())
 		_, err = testStore.CreateUser(ctx, "u-dup")
 		Expect(err).To(HaveOccurred())
+
+		_, err = testStore.UpdateUser(ctx, store.DefaultUser("u-missing"))
+		Expect(err).To(MatchError(store.ErrUserNotFound))
+
+		_, err = testStore.User(ctx, "")
+		Expect(err).To(MatchError(store.ErrUserNotFound))
+
+		_, err = testStore.CreateUser(ctx, "")
+		Expect(err).To(MatchError(store.ErrUserNotFound))
 	})
 
 	It("adds crosspost channels once, in order, and removes them", func() {
@@ -204,9 +226,64 @@ var _ = Describe("Artworks", func() {
 		byURL, err := testStore.Artwork(ctx, 0, created.URL)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(byURL.ID).To(Equal(created.ID))
+	})
 
-		_, err = testStore.CreateArtwork(ctx, &store.Artwork{Title: "d", Author: "d", URL: created.URL})
-		Expect(err).To(HaveOccurred())
+	It("creates artworks idempotently on duplicate URL, source key, and concurrent inserts", func() {
+		first, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title:     "Hello",
+			Author:    "World",
+			URL:       "https://example.com/idem/1",
+			SourceKey: "twitter:idem1",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		dupURL, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title:  "Duplicate URL",
+			Author: "Other",
+			URL:    first.URL,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dupURL.ID).To(Equal(first.ID))
+
+		dupKey, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title:     "Duplicate Key",
+			Author:    "Other",
+			URL:       "https://example.com/idem/renamed",
+			SourceKey: first.SourceKey,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dupKey.ID).To(Equal(first.ID))
+
+		const workers = 8
+		ids := make([]int, workers)
+		errs := make([]error, workers)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := range workers {
+			go func(idx int) {
+				defer wg.Done()
+
+				art, createErr := testStore.CreateArtwork(ctx, &store.Artwork{
+					Title:     "Race",
+					Author:    "Race",
+					URL:       "https://example.com/idem/race",
+					SourceKey: "twitter:idem-race",
+				})
+				if createErr != nil {
+					errs[idx] = createErr
+					return
+				}
+
+				ids[idx] = art.ID
+			}(i)
+		}
+		wg.Wait()
+
+		for i := range workers {
+			Expect(errs[i]).NotTo(HaveOccurred())
+			Expect(ids[i]).To(Equal(ids[0]))
+		}
 	})
 
 	It("pages through tied popularity without overlap or gaps", func() {
@@ -253,6 +330,10 @@ var _ = Describe("Artworks", func() {
 		escaped, err := testStore.SearchArtworks(ctx, store.ArtworkFilter{Query: "%"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(escaped).To(BeEmpty())
+
+		withTime, err := testStore.SearchArtworks(ctx, store.ArtworkFilter{Query: "hello", Time: time.Hour})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(withTime).To(HaveLen(1))
 	})
 })
 
@@ -289,6 +370,47 @@ var _ = Describe("Bookmarks", func() {
 		floor, err := testStore.Artwork(ctx, art.ID, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(floor.Favorites).To(Equal(0))
+
+		_, err = testStore.AddBookmark(ctx, &store.Bookmark{UserID: "", ArtworkID: art.ID})
+		Expect(err).To(HaveOccurred())
+
+		_, err = testStore.AddBookmark(ctx, &store.Bookmark{UserID: "bm-it", ArtworkID: 0})
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("breaks ListBookmarks ties deterministically by artwork_id", func() {
+		ts := time.Now().UTC().Truncate(time.Microsecond)
+		var artIDs []int
+		for i := range 3 {
+			art, err := testStore.CreateArtwork(ctx, &store.Artwork{
+				Title: "Tie", Author: "Tie",
+				URL: fmt.Sprintf("https://example.com/bm-tie-%d", i),
+			})
+			Expect(err).NotTo(HaveOccurred())
+			artIDs = append(artIDs, art.ID)
+
+			added, err := testStore.AddBookmark(ctx, &store.Bookmark{
+				UserID:    "bm-tie",
+				ArtworkID: art.ID,
+				CreatedAt: ts,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(added).To(BeTrue())
+		}
+
+		desc, err := testStore.ListBookmarks(ctx, "bm-tie", store.BookmarkFilterAll, store.Descending)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(desc).To(HaveLen(3))
+		Expect(desc[0].ArtworkID).To(Equal(artIDs[2]))
+		Expect(desc[1].ArtworkID).To(Equal(artIDs[1]))
+		Expect(desc[2].ArtworkID).To(Equal(artIDs[0]))
+
+		asc, err := testStore.ListBookmarks(ctx, "bm-tie", store.BookmarkFilterAll, store.Ascending)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(asc).To(HaveLen(3))
+		Expect(asc[0].ArtworkID).To(Equal(artIDs[0]))
+		Expect(asc[1].ArtworkID).To(Equal(artIDs[1]))
+		Expect(asc[2].ArtworkID).To(Equal(artIDs[2]))
 	})
 })
 

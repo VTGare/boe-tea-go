@@ -43,14 +43,12 @@ type runOpts struct {
 	isCommand     bool
 	isCrosspost   bool
 	isInteraction bool
-	messageID     snowflake.ID
 }
 
 func (p Post) optsFor() runOpts {
 	return runOpts{
 		isCommand:     p.IsCommand,
 		isInteraction: p.IsInteraction,
-		messageID:     p.MessageID,
 	}
 }
 
@@ -58,6 +56,5 @@ func (p Post) crosspostOpts() runOpts {
 	return runOpts{
 		isCommand:   p.IsCommand,
 		isCrosspost: true,
-		messageID:   p.MessageID,
 	}
 }

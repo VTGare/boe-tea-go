@@ -7,9 +7,12 @@ import (
 	"strings"
 
 	"github.com/VTGare/boe-tea-go/store"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+const defaultMaxConns = 25
 
 type postgresStore struct {
 	pool *pgxpool.Pool
@@ -20,13 +23,29 @@ type postgresStore struct {
 	*bookmarkStore
 }
 
-func New(ctx context.Context, dsn string) (store.Store, error) {
+func parsePoolConfig(dsn string) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse postgres dsn: %w", err)
 	}
 
-	cfg.MaxConns = 10
+	raw, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse postgres dsn: %w", err)
+	}
+
+	if _, hasMaxConns := raw.RuntimeParams["pool_max_conns"]; !hasMaxConns {
+		cfg.MaxConns = defaultMaxConns
+	}
+
+	return cfg, nil
+}
+
+func New(ctx context.Context, dsn string) (store.Store, error) {
+	cfg, err := parsePoolConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

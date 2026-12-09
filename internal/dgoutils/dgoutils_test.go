@@ -24,12 +24,6 @@ var _ = Describe("Range", func() {
 			Expect(r.Low).To(Equal(2))
 			Expect(r.High).To(Equal(5))
 			Expect(r.Array()).To(Equal([]int{2, 3, 4, 5}))
-			Expect(r.Map()).To(Equal(map[int]struct{}{
-				2: {},
-				3: {},
-				4: {},
-				5: {},
-			}))
 		})
 
 		It("parses a single-element range", func() {
@@ -37,7 +31,6 @@ var _ = Describe("Range", func() {
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(r.Array()).To(Equal([]int{7}))
-			Expect(r.Map()).To(Equal(map[int]struct{}{7: {}}))
 		})
 
 		It("allows a range at the MaxRangeSpan boundary", func() {
@@ -49,7 +42,6 @@ var _ = Describe("Range", func() {
 			Expect(arr).To(HaveLen(dgoutils.MaxRangeSpan))
 			Expect(arr[0]).To(Equal(1))
 			Expect(arr[len(arr)-1]).To(Equal(dgoutils.MaxRangeSpan))
-			Expect(r.Map()).To(HaveLen(dgoutils.MaxRangeSpan))
 		})
 
 		DescribeTable("rejects oversized ranges",
@@ -81,30 +73,23 @@ var _ = Describe("Range", func() {
 		})
 	})
 
-	Describe("Array and Map hardening on direct Range values", func() {
+	Describe("Array hardening on direct Range values", func() {
 		It("returns empty results when Low exceeds High", func() {
 			r := &dgoutils.Range{Low: 5, High: 2}
 
 			Expect(r.Array()).To(BeEmpty())
-			Expect(r.Map()).To(BeEmpty())
 		})
 
 		It("returns empty results for a nil receiver", func() {
 			var r *dgoutils.Range
 
 			Expect(r.Array()).To(BeEmpty())
-			Expect(r.Map()).To(BeEmpty())
 		})
 
 		It("terminates cleanly when High equals math.MaxInt", func() {
 			r := &dgoutils.Range{Low: math.MaxInt - 2, High: math.MaxInt}
 
 			Expect(r.Array()).To(Equal([]int{math.MaxInt - 2, math.MaxInt - 1, math.MaxInt}))
-			Expect(r.Map()).To(Equal(map[int]struct{}{
-				math.MaxInt - 2: {},
-				math.MaxInt - 1: {},
-				math.MaxInt:     {},
-			}))
 		})
 
 		It("caps expansion from math.MinInt to math.MaxInt at MaxRangeSpan", func() {
@@ -114,11 +99,6 @@ var _ = Describe("Range", func() {
 			Expect(arr).To(HaveLen(dgoutils.MaxRangeSpan))
 			Expect(arr[0]).To(Equal(math.MinInt))
 			Expect(arr[len(arr)-1]).To(Equal(math.MinInt + dgoutils.MaxRangeSpan - 1))
-
-			m := r.Map()
-			Expect(m).To(HaveLen(dgoutils.MaxRangeSpan))
-			Expect(m).To(HaveKey(math.MinInt))
-			Expect(m).To(HaveKey(math.MinInt + dgoutils.MaxRangeSpan - 1))
 		})
 	})
 })

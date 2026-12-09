@@ -71,16 +71,33 @@ func (a *artworkStore) CreateArtwork(ctx context.Context, artwork *store.Artwork
 
 	row := a.pool.QueryRow(ctx, `INSERT INTO artworks (id, title, author, url, source_key, images, favourites, created_at, updated_at)
 		VALUES (nextval('artwork_id_seq'), $1, $2, $3, NULLIF($4, ''), $5, 0, $6, $7)
+		ON CONFLICT DO NOTHING
 		RETURNING `+artworkColumns,
 		artwork.Title, artwork.Author, artwork.URL, artwork.SourceKey, images, now, now,
 	)
 
 	created := &store.Artwork{}
-	if err := scanArtwork(row, created); err != nil {
+	err := scanArtwork(row, created)
+	if err == nil {
+		return created, nil
+	}
+
+	if !errors.Is(err, store.ErrArtworkNotFound) {
 		return nil, err
 	}
 
-	return created, nil
+	if artwork.SourceKey != "" {
+		existing, err := a.ArtworkByKey(ctx, artwork.SourceKey)
+		if err == nil {
+			return existing, nil
+		}
+
+		if !errors.Is(err, store.ErrArtworkNotFound) {
+			return nil, err
+		}
+	}
+
+	return a.Artwork(ctx, 0, artwork.URL)
 }
 
 func (a *artworkStore) SearchArtworks(ctx context.Context, filter store.ArtworkFilter, opts ...store.ArtworkSearchOptions) ([]*store.Artwork, error) {
@@ -131,40 +148,44 @@ func (a *artworkStore) SearchArtworks(ctx context.Context, filter store.ArtworkF
 }
 
 func artworkWhere(f store.ArtworkFilter) (string, []any) {
-	switch {
-	case len(f.IDs) != 0:
-		return `WHERE id = ANY($1)`, []any{f.IDs}
-	case f.URL != "":
-		return `WHERE url = $1`, []any{f.URL}
-	case f.Query != "":
-		like := "%" + escapeILIKE(f.Query) + "%"
+	clauses := make([]string, 0)
+	args := make([]any, 0)
 
-		return `WHERE author ILIKE $1 ESCAPE '\' OR title ILIKE $1 ESCAPE '\'`, []any{like}
-	default:
-		clauses := make([]string, 0)
-		args := make([]any, 0)
-
-		if f.Author != "" {
-			args = append(args, "%"+escapeILIKE(f.Author)+"%")
-			clauses = append(clauses, fmt.Sprintf(`author ILIKE $%d ESCAPE '\'`, len(args)))
-		}
-
-		if f.Title != "" {
-			args = append(args, "%"+escapeILIKE(f.Title)+"%")
-			clauses = append(clauses, fmt.Sprintf(`title ILIKE $%d ESCAPE '\'`, len(args)))
-		}
-
-		if f.Time != 0 {
-			args = append(args, time.Now().Add(-f.Time))
-			clauses = append(clauses, fmt.Sprintf(`created_at >= $%d`, len(args)))
-		}
-
-		if len(clauses) == 0 {
-			return "", nil
-		}
-
-		return "WHERE " + strings.Join(clauses, " AND "), args
+	if len(f.IDs) != 0 {
+		args = append(args, f.IDs)
+		clauses = append(clauses, fmt.Sprintf(`id = ANY($%d)`, len(args)))
 	}
+
+	if f.URL != "" {
+		args = append(args, f.URL)
+		clauses = append(clauses, fmt.Sprintf(`url = $%d`, len(args)))
+	}
+
+	if f.Query != "" {
+		args = append(args, "%"+escapeILIKE(f.Query)+"%")
+		clauses = append(clauses, fmt.Sprintf(`(author ILIKE $%d ESCAPE '\' OR title ILIKE $%d ESCAPE '\')`, len(args), len(args)))
+	}
+
+	if f.Author != "" {
+		args = append(args, "%"+escapeILIKE(f.Author)+"%")
+		clauses = append(clauses, fmt.Sprintf(`author ILIKE $%d ESCAPE '\'`, len(args)))
+	}
+
+	if f.Title != "" {
+		args = append(args, "%"+escapeILIKE(f.Title)+"%")
+		clauses = append(clauses, fmt.Sprintf(`title ILIKE $%d ESCAPE '\'`, len(args)))
+	}
+
+	if f.Time != 0 {
+		args = append(args, time.Now().Add(-f.Time))
+		clauses = append(clauses, fmt.Sprintf(`created_at >= $%d`, len(args)))
+	}
+
+	if len(clauses) == 0 {
+		return "", nil
+	}
+
+	return "WHERE " + strings.Join(clauses, " AND "), args
 }
 
 type artworkRow interface {

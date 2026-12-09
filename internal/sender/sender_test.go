@@ -195,7 +195,7 @@ var _ = Describe("DiscordSender sends", func() {
 	It("posts messages the bot is allowed to send", func() {
 		d, api := newTestSender(newTestClient())
 
-		_, err := d.SendEmbed(gt.ChannelID, discord.Embed{Title: "art"})
+		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(api.Requests()).To(Equal([]string{"POST /api/v10/channels/3000/messages"}))
@@ -204,7 +204,7 @@ var _ = Describe("DiscordSender sends", func() {
 	It("skips sends the bot has no permission for", func() {
 		d, api := newTestSender(newTestClient(denyEveryone(discord.PermissionEmbedLinks)))
 
-		_, err := d.SendEmbed(gt.ChannelID, discord.Embed{Title: "art"})
+		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{Title: "art"}}})
 
 		Expect(err).To(MatchError(ErrSkipped))
 		Expect(api.Requests()).To(BeEmpty())
@@ -243,7 +243,7 @@ var _ = Describe("DiscordSender sends", func() {
 		d, api := newTestSender(newTestClient())
 		api.statuses = []int{500, 500, 500, 500, 500}
 
-		_, err := d.SendEmbed(gt.ChannelID, discord.Embed{})
+		_, err := d.SendComplex(gt.ChannelID, discord.MessageCreate{Embeds: []discord.Embed{{}}})
 
 		Expect(err).To(HaveOccurred())
 		Expect(api.Requests()).To(HaveLen(4))
@@ -335,15 +335,14 @@ var _ = Describe("FakeSender", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(first.ID).NotTo(BeZero())
 
-		second, err := fake.SendEmbed(2, discord.Embed{Title: "two"})
+		second, err := fake.SendComplex(2, discord.MessageCreate{Embeds: []discord.Embed{{Title: "two"}}})
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(second.ID).NotTo(Equal(first.ID))
 
-		Expect(fake.Complex).To(HaveLen(1))
+		Expect(fake.Complex).To(HaveLen(2))
 		Expect(fake.Complex[0].Message.Content).To(Equal("one"))
-		Expect(fake.Embeds).To(HaveLen(1))
-		Expect(fake.Embeds[0].Embed.Title).To(Equal("two"))
+		Expect(fake.Complex[1].Message.Embeds[0].Title).To(Equal("two"))
 	})
 
 	It("skips sends when configured to skip", func() {
@@ -352,12 +351,7 @@ var _ = Describe("FakeSender", func() {
 		_, err := fake.SendComplex(2, discord.MessageCreate{})
 
 		Expect(err).To(MatchError(ErrSkipped))
-
-		_, err = fake.SendEmbed(2, discord.Embed{})
-
-		Expect(err).To(MatchError(ErrSkipped))
 		Expect(fake.Complex).To(BeEmpty())
-		Expect(fake.Embeds).To(BeEmpty())
 	})
 
 	It("surfaces send errors to the caller", func() {

@@ -18,7 +18,6 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/VTGare/gumi/v2"
 	"github.com/disgoorg/disgo/discord"
-	"github.com/julien040/go-ternary"
 )
 
 // userGroup registers user group commands.
@@ -969,25 +968,14 @@ func firstArtworkImage(artwork *store.Artwork) string {
 }
 
 func artworkToEmbed(artwork *store.Artwork, image string, ind, length int) discord.Embed {
-	title := ternary.If(
-		length > 1,
-		fmt.Sprintf(
-			"[%v/%v] %v", ind+1, length,
-			ternary.If(
-				artwork.Title == "",
-				artwork.Author,
-				artwork.Title,
-			),
-		),
-		fmt.Sprintf(
-			"%v",
-			ternary.If(
-				artwork.Title == "",
-				artwork.Author,
-				artwork.Title,
-			),
-		),
-	)
+	title := artwork.Title
+	if title == "" {
+		title = artwork.Author
+	}
+
+	if length > 1 {
+		title = fmt.Sprintf("[%v/%v] %v", ind+1, length, title)
+	}
 
 	eb := embeds.NewBuilder()
 	eb.Title(title).URL(artwork.URL)

@@ -2,12 +2,15 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var errInvalidBookmark = errors.New("invalid bookmark: user ID and positive artwork ID are required")
 
 type bookmarkStore struct {
 	pool *pgxpool.Pool
@@ -27,7 +30,7 @@ func (b *bookmarkStore) ListBookmarks(ctx context.Context, userID string, filter
 		direction = "ASC"
 	}
 
-	query += ` ORDER BY created_at ` + direction
+	query += ` ORDER BY created_at ` + direction + `, artwork_id ` + direction
 
 	if len(opts) != 0 {
 		if opts[0].Limit > 0 {
@@ -74,6 +77,10 @@ func (b *bookmarkStore) CountBookmarks(ctx context.Context, userID string) (int6
 }
 
 func (b *bookmarkStore) AddBookmark(ctx context.Context, bookmark *store.Bookmark) (bool, error) {
+	if bookmark == nil || bookmark.UserID == "" || bookmark.ArtworkID <= 0 {
+		return false, errInvalidBookmark
+	}
+
 	if bookmark.CreatedAt.IsZero() {
 		bookmark.CreatedAt = time.Now().UTC()
 	}
@@ -108,6 +115,10 @@ func (b *bookmarkStore) AddBookmark(ctx context.Context, bookmark *store.Bookmar
 }
 
 func (b *bookmarkStore) DeleteBookmark(ctx context.Context, bookmark *store.Bookmark) (bool, error) {
+	if bookmark == nil || bookmark.UserID == "" || bookmark.ArtworkID <= 0 {
+		return false, errInvalidBookmark
+	}
+
 	tx, err := b.pool.Begin(ctx)
 	if err != nil {
 		return false, err

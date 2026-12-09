@@ -12,9 +12,9 @@ import (
 	"github.com/VTGare/boe-tea-go/artworks/deviant"
 	"github.com/VTGare/boe-tea-go/artworks/pixiv"
 	"github.com/VTGare/boe-tea-go/artworks/twitter"
+	"github.com/VTGare/boe-tea-go/internal/cache"
 	"github.com/VTGare/boe-tea-go/post"
 	"github.com/VTGare/boe-tea-go/store"
-	goCache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -57,7 +57,7 @@ func livePoster(h *harness, match func(string) (string, artworks.Provider)) *pos
 		Users:        h.store,
 		Match:        match,
 		Reposts:      newDetector(),
-		ArtworkCache: goCache.New(5*time.Minute, 10*time.Minute),
+		ArtworkCache: cache.NewTTL[string, artworks.Artwork](5*time.Minute, 1024),
 		Sender:       h.sender,
 		Log:          zap.NewNop().Sugar(),
 	})

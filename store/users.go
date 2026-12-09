@@ -21,20 +21,20 @@ type UserStore interface {
 }
 
 type User struct {
-	ID        string    `json:"id" bson:"user_id"`
-	DM        bool      `json:"dm" bson:"dm"`
-	Crosspost bool      `json:"crosspost" bson:"crosspost"`
-	Ignore    bool      `json:"ignore" bson:"ignore"`
-	Groups    []*Group  `json:"groups" bson:"channel_groups"`
-	CreatedAt time.Time `json:"created_at" bson:"created_at"`
-	UpdatedAt time.Time `json:"updated_at" bson:"updated_at"`
+	ID        string    `json:"id"`
+	DM        bool      `json:"dm"`
+	Crosspost bool      `json:"crosspost"`
+	Ignore    bool      `json:"ignore"`
+	Groups    []*Group  `json:"groups"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type Group struct {
-	Name     string   `json:"name" bson:"name"`
-	Parent   string   `json:"parent" bson:"parent"`
-	Children []string `json:"children" bson:"children"`
-	IsPair   bool     `json:"is_pair" bson:"is_pair"`
+	Name     string   `json:"name"`
+	Parent   string   `json:"parent"`
+	Children []string `json:"children"`
+	IsPair   bool     `json:"is_pair"`
 }
 
 func DefaultUser(id string) *User {

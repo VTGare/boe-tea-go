@@ -22,10 +22,6 @@ type Sender interface {
 	// bot lacks the required permissions.
 	SendComplex(channelID snowflake.ID, message discord.MessageCreate) (*discord.Message, error)
 
-	// SendEmbed sends an embed, skipping with ErrSkipped when the bot
-	// lacks the required permissions.
-	SendEmbed(channelID snowflake.ID, embed discord.Embed) (*discord.Message, error)
-
 	// DeleteMessage deletes a message, e.g. a repost in strict mode.
 	DeleteMessage(channelID, messageID snowflake.ID) error
 

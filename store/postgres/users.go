@@ -15,6 +15,10 @@ type userStore struct {
 }
 
 func (u *userStore) User(ctx context.Context, userID string) (*store.User, error) {
+	if userID == "" {
+		return nil, store.ErrUserNotFound
+	}
+
 	// Read first: the user almost always exists, so this is one round trip.
 	user, err := u.loadUser(ctx, userID)
 	if !errors.Is(err, store.ErrUserNotFound) {
@@ -35,6 +39,10 @@ func (u *userStore) User(ctx context.Context, userID string) (*store.User, error
 }
 
 func (u *userStore) CreateUser(ctx context.Context, id string) (*store.User, error) {
+	if id == "" {
+		return nil, store.ErrUserNotFound
+	}
+
 	user := store.DefaultUser(id)
 
 	_, err := u.pool.Exec(ctx, `INSERT INTO users (id, dm, crosspost, ignore, created_at, updated_at)
@@ -51,13 +59,21 @@ func (u *userStore) CreateUser(ctx context.Context, id string) (*store.User, err
 }
 
 func (u *userStore) UpdateUser(ctx context.Context, user *store.User) (*store.User, error) {
+	if user == nil || user.ID == "" {
+		return nil, store.ErrUserNotFound
+	}
+
 	user.UpdatedAt = time.Now().UTC()
 
-	_, err := u.pool.Exec(ctx, `UPDATE users SET dm=$2, crosspost=$3, ignore=$4, updated_at=$5 WHERE id=$1`,
+	tag, err := u.pool.Exec(ctx, `UPDATE users SET dm=$2, crosspost=$3, ignore=$4, updated_at=$5 WHERE id=$1`,
 		user.ID, user.DM, user.Crosspost, user.Ignore, user.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if tag.RowsAffected() == 0 {
+		return nil, store.ErrUserNotFound
 	}
 
 	return user, nil

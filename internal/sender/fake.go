@@ -16,13 +16,6 @@ type SentComplex struct {
 	Sent      *discord.Message
 }
 
-// SentEmbed records one SendEmbed call.
-type SentEmbed struct {
-	ChannelID snowflake.ID
-	Embed     discord.Embed
-	Sent      *discord.Message
-}
-
 // DeletedMessage records one DeleteMessage call.
 type DeletedMessage struct {
 	ChannelID snowflake.ID
@@ -49,7 +42,6 @@ type FakeSender struct {
 	mu sync.Mutex
 
 	Complex   []SentComplex
-	Embeds    []SentEmbed
 	Deleted   []DeletedMessage
 	Reactions []AddedReaction
 	Expired   []*discord.Message
@@ -114,27 +106,6 @@ func (f *FakeSender) SendComplex(channelID snowflake.ID, message discord.Message
 	})
 
 	return f.Complex[len(f.Complex)-1].Sent, nil
-}
-
-func (f *FakeSender) SendEmbed(channelID snowflake.ID, embed discord.Embed) (*discord.Message, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if f.SendErr != nil {
-		return nil, f.SendErr
-	}
-
-	if f.Skip {
-		return nil, ErrSkipped
-	}
-
-	f.Embeds = append(f.Embeds, SentEmbed{
-		ChannelID: channelID,
-		Embed:     embed,
-		Sent:      f.nextMessage(channelID),
-	})
-
-	return f.Embeds[len(f.Embeds)-1].Sent, nil
 }
 
 func (f *FakeSender) DeleteMessage(channelID, messageID snowflake.ID) error {
@@ -217,14 +188,6 @@ func (f *FakeSender) ReactionsAdded() []AddedReaction {
 	defer f.mu.Unlock()
 
 	return append([]AddedReaction(nil), f.Reactions...)
-}
-
-// EmbedsSent returns a copy of the recorded SendEmbed calls.
-func (f *FakeSender) EmbedsSent() []SentEmbed {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return append([]SentEmbed(nil), f.Embeds...)
 }
 
 // ComplexSent returns a copy of the recorded SendComplex calls.

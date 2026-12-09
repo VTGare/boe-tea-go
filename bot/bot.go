@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ReneKroon/ttlcache"
 	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/boe-tea-go/internal/cache"
 	"github.com/VTGare/boe-tea-go/internal/config"
@@ -19,7 +18,6 @@ import (
 	"github.com/VTGare/sengoku"
 	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/snowflake/v2"
-	goCache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 )
 
@@ -31,9 +29,9 @@ type Bot struct {
 	Router    *gumi.Router
 	Context   context.Context
 
-	BannedUsers  *ttlcache.Cache
+	BannedUsers  *cache.TTL[string, struct{}]
 	EmbedCache   *cache.EmbedCache
-	ArtworkCache *goCache.Cache
+	ArtworkCache *cache.TTL[string, artworks.Artwork]
 
 	Sengoku          *sengoku.Sengoku
 	ArtworkProviders []artworks.Provider
@@ -54,9 +52,6 @@ func New(
 	logger *zap.SugaredLogger,
 	reposts repost.Store,
 ) *Bot {
-	banned := ttlcache.NewCache()
-	banned.SetTTL(15 * time.Second)
-
 	sg := sengoku.NewSengoku(config.SauceNAO, sengoku.Config{
 		DB:      999,
 		Results: 10,
@@ -66,9 +61,9 @@ func New(
 		Log:              logger,
 		Config:           config,
 		Reposts:          reposts,
-		BannedUsers:      banned,
+		BannedUsers:      cache.NewTTL[string, struct{}](15*time.Second, 4096),
 		EmbedCache:       cache.NewEmbedCache(),
-		ArtworkCache:     goCache.New(60*time.Minute, 90*time.Minute),
+		ArtworkCache:     cache.NewTTL[string, artworks.Artwork](60*time.Minute, 4096),
 		Sengoku:          sg,
 		Client:           client,
 		Store:            store,

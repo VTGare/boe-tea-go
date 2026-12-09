@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -62,27 +63,47 @@ var _ = Describe("escapeILIKE", func() {
 })
 
 var _ = Describe("artworkWhere", func() {
-	It("filters by IDs with highest precedence", func() {
-		where, args := artworkWhere(store.ArtworkFilter{IDs: []int{1, 2}, URL: "u", Query: "q"})
+	It("filters by IDs alone", func() {
+		where, args := artworkWhere(store.ArtworkFilter{IDs: []int{1, 2}})
 
 		Expect(where).To(Equal("WHERE id = ANY($1)"))
 		Expect(args).To(HaveLen(1))
 	})
 
-	It("filters by URL when no IDs", func() {
+	It("filters by URL alone", func() {
 		where, args := artworkWhere(store.ArtworkFilter{URL: "https://x/y"})
 
 		Expect(where).To(Equal("WHERE url = $1"))
 		Expect(args).To(Equal([]any{"https://x/y"}))
 	})
 
-	It("searches title and author with a literal substring", func() {
+	It("searches title and author with a parenthesized literal substring", func() {
 		where, args := artworkWhere(store.ArtworkFilter{Query: "100%_x"})
 
-		Expect(where).To(ContainSubstring("author ILIKE $1"))
-		Expect(where).To(ContainSubstring("title ILIKE $1"))
-		Expect(where).To(ContainSubstring("OR"))
+		Expect(where).To(Equal(`WHERE (author ILIKE $1 ESCAPE '\' OR title ILIKE $1 ESCAPE '\')`))
 		Expect(args).To(Equal([]any{`%100\%\_x%`}))
+	})
+
+	It("combines Query and Time with AND", func() {
+		where, args := artworkWhere(store.ArtworkFilter{Query: "cat", Time: time.Hour})
+
+		Expect(where).To(Equal(`WHERE (author ILIKE $1 ESCAPE '\' OR title ILIKE $1 ESCAPE '\') AND created_at >= $2`))
+		Expect(args).To(HaveLen(2))
+		Expect(args[0]).To(Equal("%cat%"))
+	})
+
+	It("combines IDs and Time with AND", func() {
+		where, args := artworkWhere(store.ArtworkFilter{IDs: []int{1, 2}, Time: time.Hour})
+
+		Expect(where).To(Equal(`WHERE id = ANY($1) AND created_at >= $2`))
+		Expect(args).To(HaveLen(2))
+	})
+
+	It("combines IDs, URL and Query with AND", func() {
+		where, args := artworkWhere(store.ArtworkFilter{IDs: []int{1, 2}, URL: "https://x/y", Query: "q"})
+
+		Expect(where).To(Equal(`WHERE id = ANY($1) AND url = $2 AND (author ILIKE $3 ESCAPE '\' OR title ILIKE $3 ESCAPE '\')`))
+		Expect(args).To(HaveLen(3))
 	})
 
 	It("combines author, title and time with AND", func() {
@@ -100,6 +121,81 @@ var _ = Describe("artworkWhere", func() {
 
 		Expect(where).To(BeEmpty())
 		Expect(args).To(BeNil())
+	})
+})
+
+var _ = Describe("parsePoolConfig", func() {
+	It("defaults MaxConns to 25 when pool_max_conns is not set", func() {
+		urlCfg, err := parsePoolConfig("postgres://user:pass@localhost:5432/db?sslmode=disable")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(urlCfg.MaxConns).To(Equal(int32(25)))
+
+		kvCfg, err := parsePoolConfig("host=localhost port=5432 dbname=db sslmode=disable")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(kvCfg.MaxConns).To(Equal(int32(25)))
+	})
+
+	It("preserves explicit pool_max_conns from URL and keyword/value DSNs", func() {
+		urlCfg, err := parsePoolConfig("postgres://user:pass@localhost:5432/db?sslmode=disable&pool_max_conns=40")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(urlCfg.MaxConns).To(Equal(int32(40)))
+
+		kvCfg, err := parsePoolConfig("host=localhost port=5432 dbname=db pool_max_conns=40")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(kvCfg.MaxConns).To(Equal(int32(40)))
+	})
+})
+
+var _ = Describe("empty ID guards", func() {
+	ctx := context.Background()
+
+	It("guards guild writes against empty IDs while keeping Guild empty-ID DM fallback", func() {
+		gs := &guildStore{}
+
+		dm, err := gs.Guild(ctx, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dm.Posting.Limit).To(Equal(100))
+
+		_, err = gs.CreateGuild(ctx, "")
+		Expect(err).To(MatchError(store.ErrGuildNotFound))
+
+		_, err = gs.UpdateGuild(ctx, nil)
+		Expect(err).To(MatchError(store.ErrGuildNotFound))
+
+		_, err = gs.UpdateGuild(ctx, &store.Guild{})
+		Expect(err).To(MatchError(store.ErrGuildNotFound))
+	})
+
+	It("guards user operations against empty IDs", func() {
+		us := &userStore{}
+
+		_, err := us.User(ctx, "")
+		Expect(err).To(MatchError(store.ErrUserNotFound))
+
+		_, err = us.CreateUser(ctx, "")
+		Expect(err).To(MatchError(store.ErrUserNotFound))
+
+		_, err = us.UpdateUser(ctx, nil)
+		Expect(err).To(MatchError(store.ErrUserNotFound))
+
+		_, err = us.UpdateUser(ctx, &store.User{})
+		Expect(err).To(MatchError(store.ErrUserNotFound))
+	})
+
+	It("guards bookmark writes against missing user or artwork IDs", func() {
+		bs := &bookmarkStore{}
+
+		_, err := bs.AddBookmark(ctx, nil)
+		Expect(err).To(HaveOccurred())
+
+		_, err = bs.AddBookmark(ctx, &store.Bookmark{UserID: "", ArtworkID: 1})
+		Expect(err).To(HaveOccurred())
+
+		_, err = bs.AddBookmark(ctx, &store.Bookmark{UserID: "u1", ArtworkID: 0})
+		Expect(err).To(HaveOccurred())
+
+		_, err = bs.DeleteBookmark(ctx, &store.Bookmark{UserID: "", ArtworkID: 1})
+		Expect(err).To(HaveOccurred())
 	})
 })
 

@@ -16,9 +16,9 @@ func TestConfigUnit(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	keys := []string{
-		"POSTGRES_DSN", "MONGO_URI", "PGHOST_X",
+		"POSTGRES_DSN", "PGHOST_X",
 		"BOETEA_DISCORD_TOKEN", "BOETEA_DISCORD_AUTHOR_ID", "BOETEA_DISCORD_DEV_GUILD_ID",
-		"BOETEA_STORE_BACKEND", "BOETEA_POSTGRES_DSN", "BOETEA_MONGO_URI", "BOETEA_MONGO_DATABASE",
+		"BOETEA_STORE_BACKEND", "BOETEA_POSTGRES_DSN",
 		"BOETEA_PIXIV_AUTH_TOKEN", "BOETEA_PIXIV_REFRESH_TOKEN", "BOETEA_PIXIV_PROXY_HOST",
 		"BOETEA_SAUCENAO_KEY", "BOETEA_SENTRY_DSN",
 		"BOETEA_MEDIA_MAX_CONCURRENT", "BOETEA_MEDIA_SPOOL_DIR", "BOETEA_PPROF_PORT",
@@ -78,10 +78,9 @@ var _ = Describe("Environment", func() {
 		Expect(*cfg.Media).To(Equal(Media{MaxConcurrent: 3, SpoolDir: "/spool"}))
 		Expect(cfg.Debug.PprofPort).To(Equal(16060))
 
-		resolved, err := cfg.StoreBackend()
+		dsn, err := cfg.PostgresDSN()
 		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved.Backend).To(Equal("postgres"))
-		Expect(resolved.Postgres.DSN).To(Equal("postgres://env/db"))
+		Expect(dsn).To(Equal("postgres://env/db"))
 	})
 
 	It("lets set variables win over the file, even empty ones", func() {
@@ -103,19 +102,6 @@ var _ = Describe("Environment", func() {
 
 		Expect(cfg.Debug.PprofPort).To(Equal(0))
 		Expect(cfg.Media.MaxConcurrent).To(Equal(0))
-	})
-
-	It("puts the Mongo variables in the block that wins", func() {
-		setenv("BOETEA_MONGO_URI", "mongodb://env:27017")
-		setenv("BOETEA_MONGO_DATABASE", "env-db")
-
-		cfg, err := Load(writeTempConfig(`{"store": {"backend": "mongo",
-			"mongo": {"uri": "mongodb://nested:27017", "default_db": "boe"}}}`))
-		Expect(err).NotTo(HaveOccurred())
-
-		resolved, err := cfg.StoreBackend()
-		Expect(err).NotTo(HaveOccurred())
-		Expect(*resolved.Mongo).To(Equal(Mongo{URI: "mongodb://env:27017", Database: "env-db"}))
 	})
 
 	It("rejects numbers that don't parse", func() {
@@ -205,102 +191,80 @@ var _ = Describe("Discord", func() {
 	})
 })
 
-var _ = Describe("StoreBackend", func() {
-	const legacy = `{"mongo": {"uri": "mongodb://legacy:27017", "default_db": "boe"}}`
-
-	It("defaults to legacy top-level mongo when store block is missing", func() {
-		cfg, err := Load(writeTempConfig(legacy))
-
+var _ = Describe("PostgresDSN", func() {
+	It("resolves store.postgres.dsn when backend is empty", func() {
+		cfg, err := Load(writeTempConfig(`{"store": {"postgres": {"dsn": "postgres://u:p@h/db"}}}`))
 		Expect(err).NotTo(HaveOccurred())
 
-		resolved, err := cfg.StoreBackend()
-
+		dsn, err := cfg.PostgresDSN()
 		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved.Backend).To(Equal("mongo"))
-		Expect(resolved.Mongo.URI).To(Equal("mongodb://legacy:27017"))
+		Expect(dsn).To(Equal("postgres://u:p@h/db"))
 	})
 
-	It("prefers legacy mongo over store.mongo", func() {
-		cfg, err := Load(writeTempConfig(`{"mongo": {"uri": "mongodb://legacy:27017", "default_db": "boe"},
-			"store": {"backend": "mongo", "mongo": {"uri": "mongodb://nested:27017", "default_db": "boe"}}}`))
-
+	It("resolves store.postgres.dsn when backend is postgres", func() {
+		cfg, err := Load(writeTempConfig(`{"store": {"backend": "postgres", "postgres": {"dsn": "postgres://u:p@h/db"}}}`))
 		Expect(err).NotTo(HaveOccurred())
 
-		resolved, err := cfg.StoreBackend()
-
+		dsn, err := cfg.PostgresDSN()
 		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved.Mongo.URI).To(Equal("mongodb://legacy:27017"))
+		Expect(dsn).To(Equal("postgres://u:p@h/db"))
 	})
 
-	It("uses store.mongo when no legacy block exists", func() {
-		cfg, err := Load(writeTempConfig(`{"store": {"backend": "mongo",
-			"mongo": {"uri": "mongodb://nested:27017", "default_db": "boe"}}}`))
-
+	It("rejects unsupported backends and missing DSNs", func() {
+		cfg, err := Load(writeTempConfig(`{"store": {"backend": "mongo", "postgres": {"dsn": "postgres://u:p@h/db"}}}`))
 		Expect(err).NotTo(HaveOccurred())
+		_, err = cfg.PostgresDSN()
+		Expect(err).To(MatchError(ContainSubstring(`unsupported store backend "mongo"`)))
 
-		resolved, err := cfg.StoreBackend()
-
+		cfg, err = Load(writeTempConfig(`{"store": {"backend": "sqlite"}}`))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved.Mongo.URI).To(Equal("mongodb://nested:27017"))
-	})
-
-	It("resolves postgres from the store block", func() {
-		cfg, err := Load(writeTempConfig(`{"mongo": {"uri": "mongodb://legacy:27017", "default_db": "boe"},
-			"store": {"backend": "postgres", "postgres": {"dsn": "postgres://u:p@h/db", "database": "db"}}}`))
-
-		Expect(err).NotTo(HaveOccurred())
-
-		resolved, err := cfg.StoreBackend()
-
-		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved.Backend).To(Equal("postgres"))
-		Expect(resolved.Postgres.DSN).To(Equal("postgres://u:p@h/db"))
-	})
-
-	It("fails on unknown backends and missing configs", func() {
-		cfg, err := Load(writeTempConfig(`{"store": {"backend": "sqlite"}}`))
-		Expect(err).NotTo(HaveOccurred())
-		_, err = cfg.StoreBackend()
-		Expect(err).To(HaveOccurred())
+		_, err = cfg.PostgresDSN()
+		Expect(err).To(MatchError(ContainSubstring(`unsupported store backend "sqlite"`)))
 
 		cfg, err = Load(writeTempConfig(`{"store": {"backend": "postgres"}}`))
 		Expect(err).NotTo(HaveOccurred())
-		_, err = cfg.StoreBackend()
+		_, err = cfg.PostgresDSN()
 		Expect(err).To(HaveOccurred())
 
 		cfg, err = Load(writeTempConfig(`{}`))
 		Expect(err).NotTo(HaveOccurred())
-		_, err = cfg.StoreBackend()
+		_, err = cfg.PostgresDSN()
 		Expect(err).To(HaveOccurred())
 	})
 
 	It("lets POSTGRES_DSN env win over the file", func() {
-		Expect(os.Setenv("POSTGRES_DSN", "postgres://env/x")).To(Succeed())
-		DeferCleanup(os.Unsetenv, "POSTGRES_DSN")
+		setenv("POSTGRES_DSN", "postgres://env/x")
 
 		cfg, err := Load(writeTempConfig(`{"store": {"backend": "postgres",
-			"postgres": {"dsn": "postgres://file/x", "database": "x"}}}`))
-
+			"postgres": {"dsn": "postgres://file/x"}}}`))
 		Expect(err).NotTo(HaveOccurred())
 
-		resolved, err := cfg.StoreBackend()
-
+		dsn, err := cfg.PostgresDSN()
 		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved.Postgres.DSN).To(Equal("postgres://env/x"))
+		Expect(dsn).To(Equal("postgres://env/x"))
+	})
+
+	It("lets BOETEA_POSTGRES_DSN win over POSTGRES_DSN and the file", func() {
+		setenv("POSTGRES_DSN", "postgres://pg/x")
+		setenv("BOETEA_POSTGRES_DSN", "postgres://boetea/x")
+
+		cfg, err := Load(writeTempConfig(`{"store": {"postgres": {"dsn": "postgres://file/x"}}}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		dsn, err := cfg.PostgresDSN()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dsn).To(Equal("postgres://boetea/x"))
 	})
 
 	It("expands ${ENV} placeholders in DSNs", func() {
-		Expect(os.Setenv("PGHOST_X", "dbhost")).To(Succeed())
-		DeferCleanup(os.Unsetenv, "PGHOST_X")
+		setenv("PGHOST_X", "dbhost")
 
 		cfg, err := Load(writeTempConfig(`{"store": {"backend": "postgres",
-			"postgres": {"dsn": "postgres://u:p@${PGHOST_X}/db", "database": "db"}}}`))
-
+			"postgres": {"dsn": "postgres://u:p@${PGHOST_X}/db"}}}`))
 		Expect(err).NotTo(HaveOccurred())
 
-		resolved, err := cfg.StoreBackend()
-
+		dsn, err := cfg.PostgresDSN()
 		Expect(err).NotTo(HaveOccurred())
-		Expect(resolved.Postgres.DSN).To(Equal("postgres://u:p@dbhost/db"))
+		Expect(dsn).To(Equal("postgres://u:p@dbhost/db"))
 	})
 })

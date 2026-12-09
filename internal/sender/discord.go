@@ -84,10 +84,6 @@ func (d *DiscordSender) SendComplex(channelID snowflake.ID, message discord.Mess
 	return msg, nil
 }
 
-func (d *DiscordSender) SendEmbed(channelID snowflake.ID, embed discord.Embed) (*discord.Message, error) {
-	return d.SendComplex(channelID, discord.MessageCreate{Embeds: []discord.Embed{embed}})
-}
-
 func (d *DiscordSender) DeleteMessage(channelID, messageID snowflake.ID) error {
 	err := d.retry(func() error {
 		return d.client.Rest.DeleteMessage(channelID, messageID)

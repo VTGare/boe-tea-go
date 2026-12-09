@@ -23,7 +23,6 @@ import (
 	"github.com/VTGare/boe-tea-go/internal/spool"
 	"github.com/VTGare/boe-tea-go/repost"
 	"github.com/VTGare/boe-tea-go/store"
-	"github.com/VTGare/boe-tea-go/store/mongo"
 	"github.com/VTGare/boe-tea-go/store/postgres"
 	"github.com/VTGare/gumi/v2"
 	"github.com/VTGare/gumi/v2/middleware"
@@ -37,7 +36,6 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/getsentry/sentry-go"
 	"github.com/jackc/pgx/v5/pgxpool"
-	cache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 	"go.uber.org/zap/exp/zapslog"
 )
@@ -50,24 +48,15 @@ func initStore(ctx context.Context, cfg *config.Config) (store.Store, repost.Sto
 	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	resolved, err := cfg.StoreBackend()
+	dsn, err := cfg.PostgresDSN()
 	if err != nil {
 		return nil, nil, err
 	}
 
 	var backend store.Store
-
-	switch resolved.Backend {
-	case "postgres":
-		backend, err = postgres.New(connectCtx, resolved.Postgres.DSN)
-		if err != nil {
-			return nil, nil, err
-		}
-	default:
-		backend, err = mongo.New(connectCtx, resolved.Mongo.URI, resolved.Mongo.Database)
-		if err != nil {
-			return nil, nil, err
-		}
+	backend, err = postgres.New(connectCtx, dsn)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Init applies migrations, which can rewrite whole tables and take
@@ -79,14 +68,13 @@ func initStore(ctx context.Context, cfg *config.Config) (store.Store, repost.Sto
 		return nil, nil, err
 	}
 
-	var reposts repost.Store
-	if pg, ok := backend.(poolProvider); ok {
-		reposts = repost.NewPostgres(ctx, pg.Pool())
-	} else {
-		reposts = repost.NewMemory()
+	pg, ok := backend.(poolProvider)
+	if !ok {
+		return nil, nil, fmt.Errorf("postgres store does not expose a connection pool")
 	}
 
-	stateful := store.NewStatefulStore(backend, cache.New(30*time.Minute, 1*time.Hour))
+	reposts := repost.NewPostgres(ctx, pg.Pool())
+	stateful := store.NewStatefulStore(backend)
 
 	return stateful, reposts, nil
 }

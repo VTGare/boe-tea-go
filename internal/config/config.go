@@ -15,16 +15,14 @@ import (
 
 // Config is an application configuration struct.
 type Config struct {
-	Discord    *Discord     `json:"discord"`
-	Mongo      *Mongo       `json:"mongo"`
-	Store      *StoreConfig `json:"store"`
-	Pixiv      *Pixiv       `json:"pixiv"`
-	SauceNAO   string       `json:"saucenao"`
-	Encryption string       `json:"encryption"`
-	Sentry     string       `json:"sentry"`
-	Media      *Media       `json:"media"`
-	Debug      *Debug       `json:"debug"`
-	Quotes     []*Quote     `json:"quotes"`
+	Discord  *Discord     `json:"discord"`
+	Store    *StoreConfig `json:"store"`
+	Pixiv    *Pixiv       `json:"pixiv"`
+	SauceNAO string       `json:"saucenao"`
+	Sentry   string       `json:"sentry"`
+	Media    *Media       `json:"media"`
+	Debug    *Debug       `json:"debug"`
+	Quotes   []*Quote     `json:"quotes"`
 
 	safeQuotes []*Quote
 }
@@ -44,24 +42,12 @@ type Pixiv struct {
 	ProxyHost    string `json:"proxy_host"`
 }
 
-// Mongo stores Mongo connection configuration. Required when store backend is mongo.
-// Kept at top level for backwards compatibility with configs that predate the store selector.
-type Mongo struct {
-	URI      string `json:"uri"`
-	Database string `json:"default_db"`
-}
-
-// Postgres stores Postgres connection configuration. Required when store backend is postgres.
 type Postgres struct {
-	DSN      string `json:"dsn"`
-	Database string `json:"database"`
+	DSN string `json:"dsn"`
 }
 
-// StoreConfig selects the store backend. Backend must be "mongo" or "postgres".
-// When nil or Backend is empty, backend defaults to "mongo" using the legacy top-level Mongo block.
 type StoreConfig struct {
 	Backend  string    `json:"backend"`
-	Mongo    *Mongo    `json:"mongo"`
 	Postgres *Postgres `json:"postgres"`
 }
 
@@ -229,22 +215,6 @@ func (c *Config) applyEnv() error {
 		c.setPostgresDSN(v)
 	}
 
-	// The top-level mongo block wins over store.mongo, so the variables go there.
-	uri, db := os.Getenv("BOETEA_MONGO_URI"), os.Getenv("BOETEA_MONGO_DATABASE")
-	if uri != "" || db != "" {
-		if c.Mongo == nil {
-			c.Mongo = &Mongo{}
-		}
-
-		if uri != "" {
-			c.Mongo.URI = uri
-		}
-
-		if db != "" {
-			c.Mongo.Database = db
-		}
-	}
-
 	return nil
 }
 
@@ -291,76 +261,28 @@ func (c *Config) setPostgresDSN(dsn string) {
 	c.Store.Postgres.DSN = dsn
 }
 
-// expandStoreSecrets expands ${ENV} placeholders in store DSNs and lets
-// explicit env vars win over file values.
+// expandStoreSecrets expands ${ENV} placeholders in the Postgres DSN and lets
+// POSTGRES_DSN win over file values.
 func (c *Config) expandStoreSecrets() {
-	if c.Mongo != nil {
-		c.Mongo.URI = os.ExpandEnv(c.Mongo.URI)
-	}
-
-	if c.Store != nil {
-		if c.Store.Mongo != nil {
-			c.Store.Mongo.URI = os.ExpandEnv(c.Store.Mongo.URI)
-		}
-
-		if c.Store.Postgres != nil {
-			c.Store.Postgres.DSN = os.ExpandEnv(c.Store.Postgres.DSN)
-		}
+	if c.Store != nil && c.Store.Postgres != nil {
+		c.Store.Postgres.DSN = os.ExpandEnv(c.Store.Postgres.DSN)
 	}
 
 	if dsn := os.Getenv("POSTGRES_DSN"); dsn != "" {
 		c.setPostgresDSN(dsn)
 	}
-
-	if uri := os.Getenv("MONGO_URI"); uri != "" && c.Mongo != nil {
-		c.Mongo.URI = uri
-	}
 }
 
-// ResolvedStore is the effective store backend after applying backwards-compatibility rules.
-type ResolvedStore struct {
-	Backend  string
-	Mongo    *Mongo
-	Postgres *Postgres
-}
-
-// StoreBackend resolves the effective store backend with backwards compatibility.
-//
-//   - store block missing or backend empty -> "mongo" using legacy top-level mongo.
-//   - backend "mongo" -> legacy top-level mongo wins if present, else store.mongo.
-//   - backend "postgres" -> store.postgres (POSTGRES_DSN env wins).
-func (c *Config) StoreBackend() (ResolvedStore, error) {
-	backend := "mongo"
-	if c.Store != nil && c.Store.Backend != "" {
-		backend = c.Store.Backend
+func (c *Config) PostgresDSN() (string, error) {
+	if c.Store != nil && c.Store.Backend != "" && c.Store.Backend != "postgres" {
+		return "", fmt.Errorf("unsupported store backend %q: only \"postgres\" is supported", c.Store.Backend)
 	}
 
-	switch backend {
-	case "mongo":
-		mongo := c.Mongo
-		if mongo == nil && c.Store != nil {
-			mongo = c.Store.Mongo
-		}
-
-		if mongo == nil || mongo.URI == "" {
-			return ResolvedStore{}, fmt.Errorf("mongo backend selected but no mongo config found")
-		}
-
-		return ResolvedStore{Backend: "mongo", Mongo: mongo}, nil
-	case "postgres":
-		var pg *Postgres
-		if c.Store != nil {
-			pg = c.Store.Postgres
-		}
-
-		if pg == nil || pg.DSN == "" {
-			return ResolvedStore{}, fmt.Errorf("postgres backend selected but no postgres.dsn found")
-		}
-
-		return ResolvedStore{Backend: "postgres", Postgres: pg}, nil
-	default:
-		return ResolvedStore{}, fmt.Errorf("unknown store backend %q: must be \"mongo\" or \"postgres\"", backend)
+	if c.Store == nil || c.Store.Postgres == nil || c.Store.Postgres.DSN == "" {
+		return "", fmt.Errorf("no postgres.dsn configured")
 	}
+
+	return c.Store.Postgres.DSN, nil
 }
 
 func (c *Config) RandomQuote(nsfw bool) string {

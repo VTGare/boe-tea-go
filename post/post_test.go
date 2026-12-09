@@ -10,12 +10,12 @@ import (
 
 	"github.com/VTGare/boe-tea-go/artworks"
 	"github.com/VTGare/boe-tea-go/artworks/twitter"
+	"github.com/VTGare/boe-tea-go/internal/cache"
 	"github.com/VTGare/boe-tea-go/internal/sender"
 	"github.com/VTGare/boe-tea-go/repost"
 	"github.com/VTGare/boe-tea-go/store"
 
 	"github.com/disgoorg/snowflake/v2"
-	goCache "github.com/patrickmn/go-cache"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -241,7 +241,7 @@ type testDeps struct {
 	guilds   *stubGuilds
 	users    *stubUsers
 	reposts  *fakeReposts
-	artCache *goCache.Cache
+	artCache *cache.TTL[string, artworks.Artwork]
 	fake     *sender.FakeSender
 
 	mu          sync.Mutex
@@ -259,7 +259,7 @@ func newTestPoster() (*Poster, *testDeps) {
 		}},
 		users:       &stubUsers{user: &store.User{ID: testAuthorID.String()}},
 		reposts:     newFakeReposts(),
-		artCache:    goCache.New(5*time.Minute, 10*time.Minute),
+		artCache:    cache.NewTTL[string, artworks.Artwork](5*time.Minute, 1024),
 		fake:        sender.NewFake(),
 		randomQuote: func(bool) string { return "" },
 	}

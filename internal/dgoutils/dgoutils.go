@@ -72,16 +72,6 @@ func (r *Range) Array() []int {
 	return arr
 }
 
-func (r *Range) Map() map[int]struct{} {
-	n := r.count()
-	m := make(map[int]struct{}, n)
-	for i := range n {
-		m[r.Low+i] = struct{}{}
-	}
-
-	return m
-}
-
 func (r *Range) count() int {
 	if r == nil || r.Low > r.High {
 		return 0

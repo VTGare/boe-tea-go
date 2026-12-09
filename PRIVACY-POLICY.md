@@ -24,7 +24,7 @@ Most data mentioned above (only data stored in RAM is an exception) can be perma
 
 ## Data storage
 
-All stored data is kept on protected servers and it's kept on a password secured cloud storage (MongoDB Atlas). Please keep in mind that even with these protections, no data can ever be 100% secure. All efforts are taken to keep your data secure and private, but its absolute security cannot be guaranteed.
+All stored data is kept on protected servers in a password-secured PostgreSQL database. Please keep in mind that even with these protections, no data can ever be 100% secure. All efforts are taken to keep your data secure and private, but its absolute security cannot be guaranteed.
 
 ## Agreement
 

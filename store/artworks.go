@@ -13,18 +13,18 @@ type ArtworkStore interface {
 }
 
 type Artwork struct {
-	ID     int    `json:"id" bson:"artwork_id"`
-	Title  string `json:"title" bson:"title"`
-	Author string `json:"author" bson:"author"`
-	URL    string `json:"url" bson:"url"`
+	ID     int    `json:"id"`
+	Title  string `json:"title"`
+	Author string `json:"author"`
+	URL    string `json:"url"`
 
 	// SourceKey identifies the artwork on its provider, e.g. "twitter:123",
 	// so the same post is found again after its URL changes.
-	SourceKey string    `json:"source_key" bson:"source_key,omitempty"`
-	Images    []string  `json:"images" bson:"images"`
-	Favorites int       `json:"favourites" bson:"favourites"`
-	CreatedAt time.Time `json:"created_at" bson:"created_at"`
-	UpdatedAt time.Time `json:"updated_at" bson:"updated_at"`
+	SourceKey string    `json:"source_key"`
+	Images    []string  `json:"images"`
+	Favorites int       `json:"favourites"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type Order int

@@ -88,12 +88,6 @@ func (eb *Builder) Finalize() discord.Embed {
 	return eb.embed
 }
 
-func (eb *Builder) ErrorTemplate(message string) *Builder {
-	eb.Title("🛑 A wild error appears!").Description(message).Footer("Please use bt!feedback command if something went horribly wrong.", "")
-	eb.Color(14555148)
-	return eb
-}
-
 func (eb *Builder) SuccessTemplate(message string) *Builder {
 	eb.Title("✅ Success!").Description(message).Color(6076508)
 	return eb
@@ -101,11 +95,6 @@ func (eb *Builder) SuccessTemplate(message string) *Builder {
 
 func (eb *Builder) FailureTemplate(message string) *Builder {
 	eb.Title("❎ Failed!").Description(message).Color(16737650)
-	return eb
-}
-
-func (eb *Builder) WarnTemplate(message string) *Builder {
-	eb.Title("⚠ Warning!").Description(message).Color(16769794)
 	return eb
 }
 

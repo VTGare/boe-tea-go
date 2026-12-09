@@ -27,7 +27,6 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/snowflake/v2"
-	goCache "github.com/patrickmn/go-cache"
 	"go.uber.org/zap"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -284,7 +283,7 @@ func (h *harness) newPosterWith(guilds post.GuildStore, stub *stubProvider, repo
 		Users:        h.store,
 		Match:        stub.match,
 		Reposts:      reposts,
-		ArtworkCache: goCache.New(5*time.Minute, 10*time.Minute),
+		ArtworkCache: cache.NewTTL[string, artworks.Artwork](5*time.Minute, 1024),
 		Sender:       h.sender,
 		Log:          h.log,
 		RecordArtwork: func(p artworks.Provider) {
@@ -345,7 +344,7 @@ func newTestBot(h *harness, stub *stubProvider, reposts repost.Store) *bot.Bot {
 		Log:              zap.NewNop().Sugar(),
 		Store:            h.store,
 		Reposts:          reposts,
-		ArtworkCache:     goCache.New(5*time.Minute, 10*time.Minute),
+		ArtworkCache:     cache.NewTTL[string, artworks.Artwork](5*time.Minute, 1024),
 		EmbedCache:       cache.NewEmbedCache(),
 		Sender:           h.sender,
 		Client:           h.client,

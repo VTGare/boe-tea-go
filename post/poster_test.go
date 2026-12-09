@@ -725,7 +725,6 @@ var _ = Describe("Failed renders", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(sent).To(BeEmpty())
 		Expect(deps.fake.Complex).To(BeEmpty())
-		Expect(deps.fake.Embeds).To(BeEmpty())
 		Expect(deps.fake.Reactions).To(BeEmpty())
 		Expect(deps.recorded).To(BeEmpty())
 		Expect(deps.reposts.created()).To(BeEmpty())

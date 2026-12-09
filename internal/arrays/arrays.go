@@ -40,14 +40,6 @@ func Find[T any](slice []T, f func(T) bool) T {
 	return n
 }
 
-func Remove[T comparable](ss []T, match T) []T {
-	i := slices.Index(ss, match)
-	if i < 0 {
-		return ss
-	}
-	return slices.Delete(ss, i, i+1)
-}
-
 func RandomElement[T any](slice []T) *T {
 	if len(slice) == 0 {
 		return nil
