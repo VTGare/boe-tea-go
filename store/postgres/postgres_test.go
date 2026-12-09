@@ -124,6 +124,52 @@ var _ = Describe("artworkWhere", func() {
 	})
 })
 
+var _ = Describe("listBookmarksQuery", func() {
+	It("joins artworks and defaults to descending created_at order", func() {
+		query, args := listBookmarksQuery("u1", store.BookmarkFilterAll, store.Descending)
+
+		Expect(query).To(Equal(
+			`SELECT b.user_id, b.artwork_id, b.nsfw, b.created_at FROM bookmarks b INNER JOIN artworks a ON a.id = b.artwork_id WHERE b.user_id = $1 ORDER BY b.created_at DESC, b.artwork_id DESC`,
+		))
+		Expect(args).To(Equal([]any{"u1"}))
+	})
+
+	It("applies NSFW filter, time cutoff, popularity sort, and pagination", func() {
+		before := time.Now().Add(-24 * time.Hour)
+		query, args := listBookmarksQuery("u1", store.BookmarkFilterSafe, store.Ascending, store.BookmarkListOptions{
+			Sort:  store.ByPopularity,
+			Time:  24 * time.Hour,
+			Limit: 10,
+			Skip:  20,
+		})
+		after := time.Now().Add(-24 * time.Hour)
+
+		Expect(query).To(Equal(
+			`SELECT b.user_id, b.artwork_id, b.nsfw, b.created_at FROM bookmarks b INNER JOIN artworks a ON a.id = b.artwork_id WHERE b.user_id = $1 AND b.nsfw = $2 AND b.created_at >= $3 ORDER BY a.favourites ASC, b.artwork_id ASC LIMIT $4 OFFSET $5`,
+		))
+		Expect(args).To(HaveLen(5))
+		Expect(args[0]).To(Equal("u1"))
+		Expect(args[1]).To(BeFalse())
+		cutoff, ok := args[2].(time.Time)
+		Expect(ok).To(BeTrue())
+		Expect(cutoff).To(BeTemporally(">=", before))
+		Expect(cutoff).To(BeTemporally("<=", after))
+		Expect(args[3]).To(Equal(int64(10)))
+		Expect(args[4]).To(Equal(int64(20)))
+	})
+
+	It("filters unsafe bookmarks and ignores non-positive time", func() {
+		query, args := listBookmarksQuery("u1", store.BookmarkFilterUnsafe, store.Descending, store.BookmarkListOptions{
+			Time: -time.Hour,
+		})
+
+		Expect(query).To(Equal(
+			`SELECT b.user_id, b.artwork_id, b.nsfw, b.created_at FROM bookmarks b INNER JOIN artworks a ON a.id = b.artwork_id WHERE b.user_id = $1 AND b.nsfw = $2 ORDER BY b.created_at DESC, b.artwork_id DESC`,
+		))
+		Expect(args).To(Equal([]any{"u1", true}))
+	})
+})
+
 var _ = Describe("parsePoolConfig", func() {
 	It("defaults MaxConns to 25 when pool_max_conns is not set", func() {
 		urlCfg, err := parsePoolConfig("postgres://user:pass@localhost:5432/db?sslmode=disable")
@@ -290,13 +336,14 @@ var _ = Describe("scanGuild", func() {
 		g := &store.Guild{}
 		Expect(scanGuild(&fakeRow{vals: vals}, g)).To(Succeed())
 
-		// settingValues mirrors scanGuild minus id and timestamps.
+		// settingValues mirrors scanGuild minus id, art_channels, and timestamps.
 		values := settingValues(g)
-		Expect(values).To(HaveLen(len(vals) - 3))
+		Expect(values).To(HaveLen(len(vals) - 4))
 		Expect(values[0]).To(Equal("bt!"))
 		Expect(values[8]).To(Equal([]string{"pixiv"}))
 		Expect(values[9]).To(Equal("strict"))
 		Expect(values[10]).To(Equal("server"))
+		Expect(values[11]).To(Equal(72 * time.Hour))
 	})
 
 	It("maps no rows to ErrGuildNotFound", func() {

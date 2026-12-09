@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"errors"
 
 	"github.com/VTGare/boe-tea-go/bot"
@@ -11,11 +12,11 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 )
 
-// serveWidget sends the first page and serves button clicks until the
-// widget stops, times out, or ctx ends.
+// serveWidget sends the first page and serves button clicks in the background
+// until the widget stops, times out, or b.Context ends.
 func serveWidget(ctx *gumi.Context, b *bot.Bot, w *widget.Widget) error {
 	pages := w.Pages
-	if len(pages) == 0 {
+	if len(pages) == 0 || pages[0] == nil {
 		if ctx.IsInteraction() {
 			return ctx.Reply(gumi.Text("No artworks found."))
 		}
@@ -23,20 +24,40 @@ func serveWidget(ctx *gumi.Context, b *bot.Bot, w *widget.Widget) error {
 		return nil
 	}
 
-	if ctx.IsInteraction() {
-		if err := ctx.Reply(&gumi.Response{Embeds: widget.Embeds(pages[:1]), Components: w.Controls()}); err != nil {
-			return err
-		}
-	} else {
-		if _, err := b.Sender.SendComplex(ctx.Context(), ctx.ChannelID(), discord.MessageCreate{
-			Embeds:     widget.Embeds(pages[:1]),
-			Components: w.Controls(),
-		}); err != nil {
-			return err
-		}
+	serveCtx := b.Context
+	if serveCtx == nil {
+		serveCtx = context.Background()
 	}
 
-	return w.Serve(ctx.Context(), b.WidgetDispatcher)
+	var detach func()
+	if len(pages) > 1 && b.WidgetDispatcher != nil {
+		detach = w.Attach(serveCtx, b.WidgetDispatcher)
+	}
+
+	var err error
+	if ctx.IsInteraction() {
+		err = ctx.Reply(&gumi.Response{Embeds: widget.Embeds(pages[:1]), Components: w.Controls()})
+	} else {
+		_, err = b.Sender.SendComplex(ctx.Context(), ctx.ChannelID(), discord.MessageCreate{
+			Embeds:     widget.Embeds(pages[:1]),
+			Components: w.Controls(),
+		})
+	}
+	if err != nil {
+		if detach != nil {
+			detach()
+		}
+
+		return err
+	}
+
+	if len(pages) > 1 && b.WidgetDispatcher != nil {
+		go func() {
+			_ = w.Serve(serveCtx, b.WidgetDispatcher)
+		}()
+	}
+
+	return nil
 }
 
 // replyPages sends the pages as one message with page buttons.
@@ -73,15 +94,21 @@ func runMessage(ctx *gumi.Context) *discord.Message {
 	return msg
 }
 
+func cachedChannel(c *disgobot.Client, id snowflake.ID) (discord.Channel, bool) {
+	if c == nil || c.Caches == nil {
+		return nil, false
+	}
+
+	return c.Caches.Channel(id)
+}
+
 func fetchChannel(c *disgobot.Client, id snowflake.ID) (discord.Channel, error) {
 	if c == nil {
 		return nil, errors.New("missing discord client")
 	}
 
-	if c.Caches != nil {
-		if ch, ok := c.Caches.Channel(id); ok {
-			return ch, nil
-		}
+	if ch, ok := cachedChannel(c, id); ok {
+		return ch, nil
 	}
 
 	if c.Rest == nil {
@@ -89,6 +116,24 @@ func fetchChannel(c *disgobot.Client, id snowflake.ID) (discord.Channel, error) 
 	}
 
 	return c.Rest.GetChannel(id)
+}
+
+func channelWithoutREST(ctx *gumi.Context) (discord.Channel, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+
+	if ch, ok := cachedChannel(ctx.Client, ctx.ChannelID()); ok {
+		return ch, true
+	}
+
+	if ctx.Interaction != nil {
+		if ch := ctx.Interaction.Channel().MessageChannel; ch != nil {
+			return ch, true
+		}
+	}
+
+	return nil, false
 }
 
 func asGuildThread(ch discord.Channel) (*discord.GuildThread, bool) {
@@ -102,27 +147,7 @@ func asGuildThread(ch discord.Channel) (*discord.GuildThread, bool) {
 	return nil, false
 }
 
-// isNSFWChannel reports whether ch is marked NSFW. Threads inherit the
-// flag from their parent channel because Discord omits it on threads.
-func isNSFWChannel(ctx *gumi.Context, ch discord.Channel) bool {
-	if th, isThread := asGuildThread(ch); isThread {
-		if th == nil {
-			return false
-		}
-
-		parentID := th.ParentID()
-		if parentID == nil || ctx == nil {
-			return false
-		}
-
-		parent, err := fetchChannel(ctx.Client, *parentID)
-		if err != nil {
-			return false
-		}
-
-		ch = parent
-	}
-
+func channelNSFW(ch discord.Channel) bool {
 	switch c := ch.(type) {
 	case discord.GuildMessageChannel:
 		return c.NSFW()
@@ -137,4 +162,88 @@ func isNSFWChannel(ctx *gumi.Context, ch discord.Channel) bool {
 	default:
 		return false
 	}
+}
+
+// isNSFWChannelCached reports whether ch is NSFW without making a REST call.
+// The second return value is false only for threads whose parent isn't cached.
+func isNSFWChannelCached(ctx *gumi.Context, ch discord.Channel) (bool, bool) {
+	if th, isThread := asGuildThread(ch); isThread {
+		if th == nil {
+			return false, true
+		}
+
+		parentID := th.ParentID()
+		if parentID == nil || ctx == nil {
+			return false, true
+		}
+
+		parent, ok := cachedChannel(ctx.Client, *parentID)
+		if !ok {
+			return false, false
+		}
+
+		ch = parent
+	}
+
+	return channelNSFW(ch), true
+}
+
+// isNSFWChannel reports whether ch is marked NSFW. Threads inherit the
+// flag from their parent channel because Discord omits it on threads.
+func isNSFWChannel(ctx *gumi.Context, ch discord.Channel) bool {
+	if nsfw, ok := isNSFWChannelCached(ctx, ch); ok {
+		return nsfw
+	}
+
+	th, _ := asGuildThread(ch)
+	parent, err := fetchChannel(ctx.Client, *th.ParentID())
+	if err != nil {
+		return false
+	}
+
+	return channelNSFW(parent)
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+
+	return n
+}
+
+func truncateUTF16(s string, maxUnits int) string {
+	if maxUnits <= 0 {
+		return ""
+	}
+
+	if utf16Len(s) <= maxUnits {
+		return s
+	}
+
+	if maxUnits == 1 {
+		return "…"
+	}
+
+	limit := maxUnits - 1
+	used := 0
+	for i, r := range s {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+
+		if used+w > limit {
+			return s[:i] + "…"
+		}
+
+		used += w
+	}
+
+	return s
 }

@@ -16,13 +16,23 @@ type bookmarkStore struct {
 	pool *pgxpool.Pool
 }
 
-func (b *bookmarkStore) ListBookmarks(ctx context.Context, userID string, filter store.BookmarkFilter, order store.Order, opts ...store.BookmarkListOptions) ([]*store.Bookmark, error) {
-	query := `SELECT user_id, artwork_id, nsfw, created_at FROM bookmarks WHERE user_id = $1`
+func listBookmarksQuery(userID string, filter store.BookmarkFilter, order store.Order, opts ...store.BookmarkListOptions) (string, []any) {
+	query := `SELECT b.user_id, b.artwork_id, b.nsfw, b.created_at FROM bookmarks b INNER JOIN artworks a ON a.id = b.artwork_id WHERE b.user_id = $1`
 	args := []any{userID}
+
+	var opt store.BookmarkListOptions
+	if len(opts) != 0 {
+		opt = opts[0]
+	}
 
 	if filter != store.BookmarkFilterAll {
 		args = append(args, filter == store.BookmarkFilterUnsafe)
-		query += fmt.Sprintf(` AND nsfw = $%d`, len(args))
+		query += fmt.Sprintf(` AND b.nsfw = $%d`, len(args))
+	}
+
+	if opt.Time > 0 {
+		args = append(args, time.Now().Add(-opt.Time))
+		query += fmt.Sprintf(` AND b.created_at >= $%d`, len(args))
 	}
 
 	direction := "DESC"
@@ -30,19 +40,28 @@ func (b *bookmarkStore) ListBookmarks(ctx context.Context, userID string, filter
 		direction = "ASC"
 	}
 
-	query += ` ORDER BY created_at ` + direction + `, artwork_id ` + direction
-
-	if len(opts) != 0 {
-		if opts[0].Limit > 0 {
-			args = append(args, opts[0].Limit)
-			query += fmt.Sprintf(` LIMIT $%d`, len(args))
-		}
-
-		if opts[0].Skip > 0 {
-			args = append(args, opts[0].Skip)
-			query += fmt.Sprintf(` OFFSET $%d`, len(args))
-		}
+	sortCol := "b.created_at"
+	if opt.Sort == store.ByPopularity {
+		sortCol = "a.favourites"
 	}
+
+	query += ` ORDER BY ` + sortCol + ` ` + direction + `, b.artwork_id ` + direction
+
+	if opt.Limit > 0 {
+		args = append(args, opt.Limit)
+		query += fmt.Sprintf(` LIMIT $%d`, len(args))
+	}
+
+	if opt.Skip > 0 {
+		args = append(args, opt.Skip)
+		query += fmt.Sprintf(` OFFSET $%d`, len(args))
+	}
+
+	return query, args
+}
+
+func (b *bookmarkStore) ListBookmarks(ctx context.Context, userID string, filter store.BookmarkFilter, order store.Order, opts ...store.BookmarkListOptions) ([]*store.Bookmark, error) {
+	query, args := listBookmarksQuery(userID, filter, order, opts...)
 
 	rows, err := b.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -69,7 +88,11 @@ func (b *bookmarkStore) ListBookmarks(ctx context.Context, userID string, filter
 
 func (b *bookmarkStore) CountBookmarks(ctx context.Context, userID string) (int64, error) {
 	var count int64
-	if err := b.pool.QueryRow(ctx, `SELECT count(*) FROM bookmarks WHERE user_id=$1`, userID).Scan(&count); err != nil {
+	if err := b.pool.QueryRow(
+		ctx,
+		`SELECT COUNT(*) FROM bookmarks b INNER JOIN artworks a ON a.id = b.artwork_id WHERE b.user_id = $1`,
+		userID,
+	).Scan(&count); err != nil {
 		return 0, fmt.Errorf("failed to count bookmarks: %w", err)
 	}
 

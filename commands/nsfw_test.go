@@ -3,17 +3,19 @@ package commands
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/VTGare/boe-tea-go/bot"
+	"github.com/VTGare/boe-tea-go/internal/widget"
 	"github.com/VTGare/boe-tea-go/messages"
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/VTGare/gumi/v2"
 	"github.com/VTGare/gumi/v2/gumitest"
 	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -24,13 +26,43 @@ type bookmarkStubStore struct {
 	store.Store
 	called     bool
 	lastFilter store.BookmarkFilter
+	lastOrder  store.Order
+	lastOpts   store.BookmarkListOptions
+	bookmarks  []*store.Bookmark
+	artworks   map[int]*store.Artwork
+	artErrs    map[int]error
+	deleted    []*store.Bookmark
 }
 
-func (s *bookmarkStubStore) ListBookmarks(_ context.Context, _ string, filter store.BookmarkFilter, _ store.Order, _ ...store.BookmarkListOptions) ([]*store.Bookmark, error) {
+func (s *bookmarkStubStore) ListBookmarks(_ context.Context, _ string, filter store.BookmarkFilter, order store.Order, opts ...store.BookmarkListOptions) ([]*store.Bookmark, error) {
 	s.called = true
 	s.lastFilter = filter
+	s.lastOrder = order
+	if len(opts) > 0 {
+		s.lastOpts = opts[0]
+	} else {
+		s.lastOpts = store.BookmarkListOptions{}
+	}
 
-	return nil, nil
+	return s.bookmarks, nil
+}
+
+func (s *bookmarkStubStore) Artwork(_ context.Context, id int, _ string) (*store.Artwork, error) {
+	if err, ok := s.artErrs[id]; ok {
+		return nil, err
+	}
+
+	if art, ok := s.artworks[id]; ok {
+		return art, nil
+	}
+
+	return nil, store.ErrArtworkNotFound
+}
+
+func (s *bookmarkStubStore) DeleteBookmark(_ context.Context, bm *store.Bookmark) (bool, error) {
+	s.deleted = append(s.deleted, bm)
+
+	return true, nil
 }
 
 func unmarshalChannel(payload map[string]any) discord.Channel {
@@ -59,16 +91,26 @@ var _ = Describe("NSFW channel detection and /bookmarks list", func() {
 	)
 
 	var (
-		client  *disgobot.Client
-		st      *bookmarkStubStore
-		router  *gumi.Router
-		lastErr error
+		client    *disgobot.Client
+		rec       *gumitest.Recorder
+		transport *sauceTransport
+		st        *bookmarkStubStore
+		router    *gumi.Router
+		disp      *widget.Dispatcher
+		botCancel context.CancelFunc
+		lastErr   error
 	)
 
 	BeforeEach(func() {
-		client, _ = gumitest.NewClient()
+		client, rec = gumitest.NewClient()
 		lastErr = nil
-		st = &bookmarkStubStore{}
+		st = &bookmarkStubStore{
+			artworks: make(map[int]*store.Artwork),
+			artErrs:  make(map[int]error),
+		}
+		disp = widget.NewDispatcher()
+		var botCtx context.Context
+		botCtx, botCancel = context.WithCancel(context.Background())
 
 		client.Caches.AddChannel(gumitest.GuildChannel(map[string]any{
 			"id":       sfwChanID.String(),
@@ -120,17 +162,9 @@ var _ = Describe("NSFW channel detection and /bookmarks list", func() {
 			"name":      "rest-thread",
 		}))
 
-		client.Rest.HTTPClient().Transport = &sauceTransport{
+		transport = &sauceTransport{
 			handler: func(req *http.Request) (*http.Response, error) {
 				switch {
-				case strings.HasSuffix(req.URL.Path, "/callback"):
-					return &http.Response{
-						StatusCode: http.StatusNoContent,
-						Status:     http.StatusText(http.StatusNoContent),
-						Header:     http.Header{"Content-Type": {"application/json"}},
-						Body:       io.NopCloser(strings.NewReader("")),
-						Request:    req,
-					}, nil
 				case strings.HasSuffix(req.URL.Path, "/channels/"+dmChanID.String()):
 					return sauceJSONResp(req, http.StatusOK, map[string]any{
 						"id":   dmChanID.String(),
@@ -145,10 +179,11 @@ var _ = Describe("NSFW channel detection and /bookmarks list", func() {
 						"nsfw":     true,
 					}), nil
 				default:
-					return sauceJSONResp(req, http.StatusOK, make(map[string]any)), nil
+					return rec.RoundTrip(req)
 				}
 			},
 		}
+		client.Rest.HTTPClient().Transport = transport
 
 		router = gumi.New(gumi.Config{
 			ErrorHandler: func(_ *gumi.Context, err error) {
@@ -156,8 +191,17 @@ var _ = Describe("NSFW channel detection and /bookmarks list", func() {
 			},
 		})
 
-		b := &bot.Bot{Router: router, Store: st}
+		b := &bot.Bot{
+			Router:           router,
+			Store:            st,
+			Context:          botCtx,
+			WidgetDispatcher: disp,
+		}
 		router.MustRegister(userGroup(b)...)
+	})
+
+	AfterEach(func() {
+		botCancel()
 	})
 
 	Describe("isNSFWChannel and warningEmbed", func() {
@@ -283,15 +327,180 @@ var _ = Describe("NSFW channel detection and /bookmarks list", func() {
 			Expect(st.lastFilter).To(Equal(store.BookmarkFilterSafe))
 		})
 
-		It("allows mode:nsfw and defaults to all in DMs", func() {
+		It("allows mode:nsfw and defaults to all in DMs without REST channel lookup", func() {
 			invoke(dmChanID, true, "nsfw")
 			Expect(st.called).To(BeTrue())
 			Expect(st.lastFilter).To(Equal(store.BookmarkFilterUnsafe))
+			Expect(transport.requested("/channels/" + dmChanID.String())).To(BeFalse())
 
 			st.called = false
 			invoke(dmChanID, true, "")
 			Expect(st.called).To(BeTrue())
 			Expect(st.lastFilter).To(Equal(store.BookmarkFilterAll))
+			Expect(transport.requested("/channels/" + dmChanID.String())).To(BeFalse())
+		})
+
+		It("uses interaction channel metadata for uncached guild channels without REST and defers before REST on uncached thread parents", func() {
+			const uncachedInteractionNSFW snowflake.ID = 3088
+			nextUserID++
+			inter := gumitest.Command(nextUserID, "bookmarks", gumitest.Sub("list", gumitest.String("mode", "nsfw"))).
+				InGuild(guildID, uncachedInteractionNSFW)
+			inter.Payload()["channel"] = map[string]any{
+				"id":       uncachedInteractionNSFW.String(),
+				"type":     discord.ChannelTypeGuildText,
+				"guild_id": guildID.String(),
+				"name":     "uncached-nsfw-inter",
+				"nsfw":     true,
+			}
+
+			router.HandleInteraction(inter.Event(client))
+			Expect(st.called).To(BeTrue())
+			Expect(st.lastFilter).To(Equal(store.BookmarkFilterUnsafe))
+			Expect(transport.requested("/channels/" + uncachedInteractionNSFW.String())).To(BeFalse())
+
+			st.called = false
+			transport.mu.Lock()
+			transport.paths = nil
+			transport.mu.Unlock()
+
+			invoke(restThreadID, false, "nsfw")
+			Expect(st.called).To(BeTrue())
+			Expect(st.lastFilter).To(Equal(store.BookmarkFilterUnsafe))
+
+			transport.mu.Lock()
+			paths := append([]string(nil), transport.paths...)
+			transport.mu.Unlock()
+
+			callbackIdx, channelIdx := -1, -1
+			for i, p := range paths {
+				if callbackIdx == -1 && strings.HasSuffix(p, "/callback") {
+					callbackIdx = i
+				}
+				if channelIdx == -1 && strings.Contains(p, "/channels/"+uncachedNSFWChanID.String()) {
+					channelIdx = i
+				}
+			}
+			Expect(callbackIdx).To(BeNumerically(">=", 0))
+			Expect(channelIdx).To(BeNumerically(">", callbackIdx))
+		})
+
+		It("defers slash requests after validation and forwards sort and during options", func() {
+			invoke(sfwChanID, false, "nsfw")
+			Expect(lastErr).To(Equal(messages.ErrNSFWOnly()))
+			Expect(rec.ResponseTypes()).To(BeEmpty())
+
+			lastErr = nil
+			nextUserID++
+			ev := gumitest.Command(nextUserID, "bookmarks", gumitest.Sub("list",
+				gumitest.String("sort", "popularity"),
+				gumitest.String("order", "asc"),
+				gumitest.String("during", "week"),
+			)).InGuild(guildID, sfwChanID).Event(client)
+			router.HandleInteraction(ev)
+
+			Expect(rec.ResponseTypes()).To(ContainElement(discord.InteractionResponseTypeDeferredCreateMessage))
+			Expect(st.called).To(BeTrue())
+			Expect(st.lastOrder).To(Equal(store.Ascending))
+			Expect(st.lastOpts.Sort).To(Equal(store.ByPopularity))
+			Expect(st.lastOpts.Time).To(Equal(7 * 24 * time.Hour))
+		})
+
+		It("skips concurrently deleted page 0 bookmarks and returns ErrUserNoBookmarks if none remain", func() {
+			st.bookmarks = []*store.Bookmark{
+				{UserID: userID.String(), ArtworkID: 101},
+				{UserID: userID.String(), ArtworkID: 102},
+			}
+			st.artErrs[101] = store.ErrArtworkNotFound
+			st.artworks[102] = &store.Artwork{
+				ID:     102,
+				Title:  "Second Art",
+				Author: "Artist",
+				URL:    "https://example.com/102",
+				Images: []string{"https://example.com/102.png"},
+			}
+
+			invoke(sfwChanID, false, "sfw")
+			Expect(lastErr).NotTo(HaveOccurred())
+
+			var patchReq *gumitest.Request
+			for i := range rec.Requests() {
+				req := rec.Requests()[i]
+				if req.Method == http.MethodPatch && strings.HasSuffix(req.Path, "/messages/@original") {
+					patchReq = &req
+				}
+			}
+
+			Expect(patchReq).NotTo(BeNil())
+			embeds, ok := patchReq.Body["embeds"].([]any)
+			Expect(ok).To(BeTrue())
+			Expect(embeds).To(HaveLen(1))
+			Expect(embeds[0].(map[string]any)["title"]).To(Equal("Second Art"))
+
+			// If all bookmarks were deleted concurrently, return ErrUserNoBookmarks without sending empty embeds.
+			st.bookmarks = []*store.Bookmark{{UserID: userID.String(), ArtworkID: 101}}
+			invoke(sfwChanID, false, "sfw")
+			Expect(lastErr).To(BeAssignableToTypeOf(&messages.UserErr{}))
+		})
+
+		It("loads page 1 via widget.WithLoader when clicking Next", func() {
+			st.bookmarks = []*store.Bookmark{
+				{UserID: userID.String(), ArtworkID: 201},
+				{UserID: userID.String(), ArtworkID: 202},
+			}
+			st.artworks[201] = &store.Artwork{
+				ID:     201,
+				Title:  "Page One",
+				Author: "Alice",
+				URL:    "https://example.com/201",
+				Images: []string{"https://example.com/201.png"},
+			}
+			st.artworks[202] = &store.Artwork{
+				ID:     202,
+				Title:  "Page Two",
+				Author: "Bob",
+				URL:    "https://example.com/202",
+				Images: []string{"https://example.com/202.png"},
+			}
+
+			nextUserID++
+			uid := nextUserID
+			ev := gumitest.Command(uid, "bookmarks", gumitest.Sub("list", gumitest.String("mode", "sfw"))).
+				InGuild(guildID, sfwChanID).Event(client)
+			router.HandleInteraction(ev)
+			Expect(lastErr).NotTo(HaveOccurred())
+
+			var nextID string
+			for _, req := range rec.Requests() {
+				if req.Method != http.MethodPatch || !strings.HasSuffix(req.Path, "/messages/@original") {
+					continue
+				}
+
+				rows, _ := req.Body["components"].([]any)
+				Expect(rows).NotTo(BeEmpty())
+				row := rows[0].(map[string]any)
+				for _, rawBtn := range row["components"].([]any) {
+					btn := rawBtn.(map[string]any)
+					if cid, _ := btn["custom_id"].(string); strings.HasSuffix(cid, ":next") {
+						nextID = cid
+					}
+				}
+			}
+
+			Expect(nextID).NotTo(BeEmpty())
+
+			btnEv := gumitest.Button(uid, nextID).Event(client)
+			disp.Handle(&events.ComponentInteractionCreate{
+				GenericEvent:         btnEv.GenericEvent,
+				ComponentInteraction: btnEv.Interaction.(discord.ComponentInteraction),
+				Respond:              btnEv.Respond,
+			})
+
+			Eventually(rec.Edits).Should(HaveLen(2))
+			edit := rec.Edits()[1]
+			embeds, ok := edit.Body["embeds"].([]any)
+			Expect(ok).To(BeTrue())
+			Expect(embeds).To(HaveLen(1))
+			Expect(embeds[0].(map[string]any)["title"]).To(Equal("[2/2] Page Two"))
 		})
 	})
 })

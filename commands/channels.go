@@ -19,8 +19,11 @@ import (
 // artChannelTypes are channels Boe Tea can post artwork in.
 var artChannelTypes = []discord.ChannelType{discord.ChannelTypeGuildText, discord.ChannelTypeGuildNews}
 
-// channelsPerPage is how many channels one /channels list page shows.
-const channelsPerPage = 20
+const (
+	// channelsPerPage is how many channels one /channels list page shows.
+	channelsPerPage    = 20
+	maxChannelsDescLen = 4096
+)
 
 func channelsCommand(b *bot.Bot) *gumi.Command {
 	manage := []gumi.Check{gumi.HasPermissions(discord.PermissionManageGuild)}
@@ -33,10 +36,12 @@ func channelsCommand(b *bot.Bot) *gumi.Command {
 		Description: "Lists or changes where Boe Tea posts artwork.",
 		Checks:      []gumi.Check{gumi.GuildOnly},
 		Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
+		Contexts:    guildContexts,
 		Subcommands: []*gumi.Command{
 			{
 				Name:        "list",
 				Description: "Shows art channels.",
+				Defer:       true,
 				Examples:    []string{"channels list"},
 				Handler:     listChannels(b),
 			},
@@ -153,50 +158,57 @@ func changeChannels(b *bot.Bot, add bool) gumi.Handler {
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 10*time.Second)
 		defer cancel()
 
-		guild, _, err := store.GetOrCreateGuild(reqCtx, b.Store, ctx.GuildID().String())
-		if err != nil {
-			return err
-		}
-
 		all, err := guildChannels(ctx.Client, ctx.GuildID())
 		if err != nil {
 			return err
 		}
 
 		raw := strings.Fields(ctx.Options.String("channels"))
-		ids := make([]string, 0, len(raw))
-		for _, arg := range raw {
-			id := dgoutils.TrimmerRaw(arg)
-			known := slices.ContainsFunc(all, func(c channel) bool { return c.ID == id })
-
-			// Removing a deleted channel by ID is fine; adding one is not.
-			if !known && (add || !slices.Contains(guild.ArtChannels, id)) {
-				return gumi.Errorf("`%s` isn't a channel in this server.", arg)
-			}
-
-			ids = append(ids, id)
-		}
-
-		targets := expandArtChannels(all, pickedChannels(all, ids))
-		if len(targets) == 0 {
-			return gumi.Errorf("Those aren't text channels or categories with text channels.")
-		}
 
 		var changed, skipped []string
-		for _, id := range targets {
-			if slices.Contains(guild.ArtChannels, id) == add {
-				skipped = append(skipped, id)
-			} else {
-				changed = append(changed, id)
+		if err := withGuildLock(ctx.GuildID(), func() error {
+			guild, _, err := store.GetOrCreateGuild(reqCtx, b.Store, ctx.GuildID().String())
+			if err != nil {
+				return err
 			}
-		}
 
-		if add {
-			_, err = b.Store.AddArtChannels(reqCtx, guild.ID, changed)
-		} else {
-			_, err = b.Store.DeleteArtChannels(reqCtx, guild.ID, changed)
-		}
-		if err != nil {
+			ids := make([]string, 0, len(raw))
+			for _, arg := range raw {
+				id := dgoutils.TrimmerRaw(arg)
+				known := slices.ContainsFunc(all, func(c channel) bool { return c.ID == id })
+
+				// Removing a deleted channel by ID is fine; adding one is not.
+				if !known && (add || !slices.Contains(guild.ArtChannels, id)) {
+					return gumi.Errorf("`%s` isn't a channel in this server.", arg)
+				}
+
+				ids = append(ids, id)
+			}
+
+			targets := expandArtChannels(all, pickedChannels(all, ids))
+			if len(targets) == 0 {
+				return gumi.Errorf("Those aren't text channels or categories with text channels.")
+			}
+
+			for _, id := range targets {
+				if slices.Contains(guild.ArtChannels, id) == add {
+					skipped = append(skipped, id)
+				} else {
+					changed = append(changed, id)
+				}
+			}
+
+			if len(changed) == 0 {
+				return nil
+			}
+
+			if add {
+				_, err = b.Store.AddArtChannels(reqCtx, guild.ID, changed)
+			} else {
+				_, err = b.Store.DeleteArtChannels(reqCtx, guild.ID, changed)
+			}
+			return err
+		}); err != nil {
 			return err
 		}
 
@@ -210,15 +222,82 @@ func channelsChangedEmbed(add bool, changed, skipped []string) discord.Embed {
 		verb, already = "Removed", "weren't art channels"
 	}
 
-	desc := fmt.Sprintf("**%s %d art %s**", verb, len(changed), plural(len(changed), "channel"))
-	if len(changed) > 0 {
-		desc += "\n" + mentions(changed)
+	header := fmt.Sprintf("**%s %d art %s**", verb, len(changed), plural(len(changed), "channel"))
+	remaining := maxChannelsDescLen - len(header)
+
+	var changedPart, skippedPart string
+	skippedOverhead := len("\n-# ") + 1 + len(already)
+
+	switch {
+	case len(changed) > 0 && len(skipped) > 0:
+		fullChanged := mentions(changed)
+		fullSkipped := mentions(skipped)
+		if 1+len(fullChanged)+skippedOverhead+len(fullSkipped) <= remaining {
+			changedPart = fullChanged
+			skippedPart = fullSkipped
+		} else {
+			skippedBudget := min(len(fullSkipped), max(remaining/4-skippedOverhead, 32))
+			skippedPart = joinMentionsCapped(skipped, skippedBudget)
+			changedBudget := remaining - 1 - skippedOverhead - len(skippedPart)
+			changedPart = joinMentionsCapped(changed, changedBudget)
+		}
+	case len(changed) > 0:
+		changedPart = joinMentionsCapped(changed, remaining-1)
+	case len(skipped) > 0:
+		skippedPart = joinMentionsCapped(skipped, remaining-skippedOverhead)
 	}
-	if len(skipped) > 0 {
-		desc += fmt.Sprintf("\n-# %s %s", mentions(skipped), already)
+
+	desc := header
+	if changedPart != "" {
+		desc += "\n" + changedPart
+	}
+	if skippedPart != "" {
+		desc += fmt.Sprintf("\n-# %s %s", skippedPart, already)
 	}
 
 	return discord.Embed{Color: successColor, Description: desc}
+}
+
+func joinMentionsCapped(ids []string, budget int) string {
+	if len(ids) == 0 || budget <= 0 {
+		return ""
+	}
+
+	var sb strings.Builder
+	for i, id := range ids {
+		mention := "<#" + id + ">"
+		sep := ""
+		if sb.Len() > 0 {
+			sep = " "
+		}
+
+		remAfter := len(ids) - i - 1
+		suffixLen := 0
+		if remAfter > 0 {
+			suffixLen = len(fmt.Sprintf(" (+%d more)", remAfter))
+		}
+
+		if sb.Len()+len(sep)+len(mention)+suffixLen > budget {
+			rem := len(ids) - i
+			if sb.Len() > 0 {
+				fmt.Fprintf(&sb, " (+%d more)", rem)
+			} else {
+				s := fmt.Sprintf("(+%d more)", rem)
+				if len(s) <= budget {
+					return s
+				}
+
+				return "…"
+			}
+
+			break
+		}
+
+		sb.WriteString(sep)
+		sb.WriteString(mention)
+	}
+
+	return sb.String()
 }
 
 func listChannels(b *bot.Bot) gumi.Handler {
@@ -226,28 +305,40 @@ func listChannels(b *bot.Bot) gumi.Handler {
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 10*time.Second)
 		defer cancel()
 
-		guild, _, err := store.GetOrCreateGuild(reqCtx, b.Store, ctx.GuildID().String())
-		if err != nil {
-			return err
-		}
-
 		all, err := guildChannels(ctx.Client, ctx.GuildID())
 		if err != nil {
 			return err
 		}
 
-		// Channels deleted while the bot was offline never sent a delete event,
-		// so clean them up here.
-		deleted := slices.DeleteFunc(slices.Clone(guild.ArtChannels), func(id string) bool {
-			return slices.ContainsFunc(all, func(c channel) bool { return c.ID == id })
-		})
-		if len(deleted) > 0 {
-			if guild, err = b.Store.DeleteArtChannels(reqCtx, guild.ID, deleted); err != nil {
+		var (
+			artChannels []string
+			cleaned     int
+		)
+		if err := withGuildLock(ctx.GuildID(), func() error {
+			guild, _, err := store.GetOrCreateGuild(reqCtx, b.Store, ctx.GuildID().String())
+			if err != nil {
 				return err
 			}
+
+			// Channels deleted while the bot was offline never sent a delete event,
+			// so clean them up here.
+			deleted := slices.DeleteFunc(slices.Clone(guild.ArtChannels), func(id string) bool {
+				return slices.ContainsFunc(all, func(c channel) bool { return c.ID == id })
+			})
+			if len(deleted) > 0 {
+				if guild, err = b.Store.DeleteArtChannels(reqCtx, guild.ID, deleted); err != nil {
+					return err
+				}
+			}
+
+			artChannels = slices.Clone(guild.ArtChannels)
+			cleaned = len(deleted)
+			return nil
+		}); err != nil {
+			return err
 		}
 
-		return replyPages(ctx, b, channelPages(guild.ArtChannels, len(deleted)))
+		return replyPages(ctx, b, channelPages(artChannels, cleaned))
 	}
 }
 

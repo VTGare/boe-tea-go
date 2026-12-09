@@ -22,6 +22,16 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 )
 
+const (
+	maxGroupNameLen       = 64
+	maxGroupsPerPage      = 10
+	maxGroupPageChars     = 5500
+	maxEmbedTitleLen      = 256
+	maxEmbedFieldNameLen  = 256
+	maxEmbedFieldValueLen = 1024
+	maxEmbedDescLen       = 4096
+)
+
 // userGroup registers user group commands.
 func userGroup(b *bot.Bot) []*gumi.Command {
 	userCooldown := func() *gumi.Cooldown {
@@ -39,7 +49,7 @@ func userGroup(b *bot.Bot) []*gumi.Command {
 			Name:        "create",
 			Description: "Creates a new crosspost group.",
 			Options: []*gumi.Option{
-				gumi.String("name", "Group name").Require(),
+				gumi.String("name", "Group name").Require().WithLength(1, maxGroupNameLen),
 				gumi.Channel("parent", "Parent channel").Require(),
 			},
 			Examples: []string{"groups create lewds #nsfw"},
@@ -49,7 +59,7 @@ func userGroup(b *bot.Bot) []*gumi.Command {
 			Name:        "pair",
 			Description: "Creates a new crosspost pair.",
 			Options: []*gumi.Option{
-				gumi.String("name", "Pair name").Require(),
+				gumi.String("name", "Pair name").Require().WithLength(1, maxGroupNameLen),
 				gumi.Channel("first", "First channel").Require().
 					WithChannelTypes(discord.ChannelTypeGuildText),
 				gumi.Channel("second", "Second channel").Require().
@@ -102,7 +112,7 @@ func userGroup(b *bot.Bot) []*gumi.Command {
 			Description: "Renames a crosspost group.",
 			Options: []*gumi.Option{
 				gumi.String("from", "Current name").Require(),
-				gumi.String("to", "New name").Require(),
+				gumi.String("to", "New name").Require().WithLength(1, maxGroupNameLen),
 			},
 			Examples: []string{"groups rename cuteAnimeGirls AnimeGirls"},
 			Handler:  rename(b),
@@ -112,7 +122,7 @@ func userGroup(b *bot.Bot) []*gumi.Command {
 			Description: "Copies a crosspost group with a different parent channel.",
 			Options: []*gumi.Option{
 				gumi.String("from", "Source group").Require(),
-				gumi.String("to", "New group").Require(),
+				gumi.String("to", "New group").Require().WithLength(1, maxGroupNameLen),
 				gumi.Channel("parent", "New parent channel").Require(),
 			},
 			Examples: []string{"groups copy sfw1 sfw2 #za-warudo"},
@@ -235,16 +245,10 @@ func userToggle(b *bot.Bot, setting, description string) *gumi.Command {
 	}
 }
 
-// groups shows the full list of crosspost groups.
 func groups(b *bot.Bot) gumi.Handler {
-	type groupData struct {
-		Name        string
-		Description string
-	}
-
-	type groupList struct {
-		Pairs  []groupData
-		Groups []groupData
+	type groupField struct {
+		Name  string
+		Value string
 	}
 
 	return func(ctx *gumi.Context) error {
@@ -254,53 +258,128 @@ func groups(b *bot.Bot) gumi.Handler {
 		}
 
 		locale := messages.UserGroupsEmbed(ctx.Author().Username)
-		eb := embeds.NewBuilder()
 
-		eb.Title(locale.Title)
-		eb.Description(locale.Description)
-
-		var groupList groupList
+		var pairs, regular []groupField
 		for _, group := range user.Groups {
-			var category, parent, children string
+			var category, header string
 			if group.IsPair {
 				category = locale.Pair
 			} else {
 				category = locale.Group
-				parent = fmt.Sprintf(
-					"**%v:** %v\n",
-					locale.Parent,
-					fmt.Sprintf("<#%v> | `%v`", group.Parent, group.Parent),
+				header = fmt.Sprintf(
+					"**%v:** <#%v> | `%v`\n**%v:**\n",
+					locale.Parent, group.Parent, group.Parent,
+					locale.Children,
 				)
-				children = fmt.Sprintf("**%v:** \n", locale.Children)
 			}
 
-			name := fmt.Sprintf("%v «%v»", category, group.Name)
-			desc := fmt.Sprintf(
-				"%v %v %v",
-				parent,
-				children,
-				strings.Join(arrays.Map(group.Children, func(s string) string {
-					return fmt.Sprintf("<#%v> | `%v`", s, s)
-				}), "\n"),
-			)
+			field := groupField{
+				Name:  truncateUTF16(fmt.Sprintf("%v «%v»", category, group.Name), maxEmbedFieldNameLen),
+				Value: formatGroupFieldValue(header, group.Children),
+			}
 
 			if group.IsPair {
-				groupList.Pairs = append(groupList.Pairs, groupData{name, desc})
+				pairs = append(pairs, field)
 			} else {
-				groupList.Groups = append(groupList.Groups, groupData{name, desc})
+				regular = append(regular, field)
 			}
 		}
 
-		for _, pair := range groupList.Pairs {
-			eb.AddField(pair.Name, pair.Description)
+		fields := slices.Concat(pairs, regular)
+		if len(fields) == 0 {
+			eb := embeds.NewBuilder()
+			eb.Title(locale.Title).Description(locale.Description)
+
+			return replyPages(ctx, b, []discord.Embed{eb.Finalize()})
 		}
 
-		for _, group := range groupList.Groups {
-			eb.AddField(group.Name, group.Description)
+		baseChars := utf16Len(locale.Title) + utf16Len(locale.Description)
+
+		var chunks [][]groupField
+		var cur []groupField
+		curChars := baseChars
+		for _, f := range fields {
+			fieldChars := utf16Len(f.Name) + utf16Len(f.Value)
+			if len(cur) > 0 && (len(cur) >= maxGroupsPerPage || curChars+fieldChars > maxGroupPageChars) {
+				chunks = append(chunks, cur)
+				cur = nil
+				curChars = baseChars
+			}
+
+			cur = append(cur, f)
+			curChars += fieldChars
+		}
+		if len(cur) > 0 {
+			chunks = append(chunks, cur)
 		}
 
-		return ctx.Reply(gumi.Embed(eb.Finalize()))
+		pages := make([]discord.Embed, 0, len(chunks))
+		for i, chunk := range chunks {
+			eb := embeds.NewBuilder()
+			eb.Title(locale.Title).Description(locale.Description)
+			for _, f := range chunk {
+				eb.AddField(f.Name, f.Value)
+			}
+
+			if len(chunks) > 1 {
+				eb.Footer(fmt.Sprintf("Page %d/%d", i+1, len(chunks)), "")
+			}
+
+			pages = append(pages, eb.Finalize())
+		}
+
+		return replyPages(ctx, b, pages)
 	}
+}
+
+func formatGroupFieldValue(header string, children []string) string {
+	if len(children) == 0 {
+		return truncateUTF16(header+"None", maxEmbedFieldValueLen)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(header)
+	used := utf16Len(header)
+
+	for i, ch := range children {
+		line := fmt.Sprintf("<#%v> | `%v`", ch, ch)
+		prefix := ""
+		if i > 0 {
+			prefix = "\n"
+		}
+
+		remaining := len(children) - i - 1
+		reserve := 0
+		if remaining > 0 {
+			reserve = utf16Len(fmt.Sprintf("\n(+%d more)", remaining))
+		}
+
+		needed := utf16Len(prefix) + utf16Len(line)
+		if used+needed+reserve > maxEmbedFieldValueLen {
+			more := len(children) - i
+			suffix := fmt.Sprintf("(+%d more)", more)
+			if i > 0 {
+				suffix = "\n" + suffix
+			}
+
+			if used+utf16Len(suffix) <= maxEmbedFieldValueLen {
+				sb.WriteString(suffix)
+			}
+
+			return truncateUTF16(sb.String(), maxEmbedFieldValueLen)
+		}
+
+		sb.WriteString(prefix)
+		sb.WriteString(line)
+		used += needed
+	}
+
+	val := sb.String()
+	if strings.TrimSpace(val) == "" {
+		return "None"
+	}
+
+	return truncateUTF16(val, maxEmbedFieldValueLen)
 }
 
 // newGroup creates a new crosspost group.
@@ -340,6 +419,9 @@ func newGroup(b *bot.Bot) gumi.Handler {
 			Children: []string{},
 			IsPair:   false,
 		})
+		if errors.Is(err, store.ErrGroupAlreadyExists) {
+			return messages.ErrGroupAlreadyExists(name)
+		}
 
 		if err := handleStoreError(err, messages.ErrNewGroup(name, parent)); err != nil {
 			return err
@@ -409,6 +491,9 @@ func newPair(b *bot.Bot) gumi.Handler {
 			Children: children,
 			IsPair:   true,
 		})
+		if errors.Is(err, store.ErrGroupAlreadyExists) {
+			return messages.ErrGroupAlreadyExists(name)
+		}
 
 		if err := handleStoreError(err, messages.ErrNewPair(name, children)); err != nil {
 			return err
@@ -427,11 +512,18 @@ func delGroup(b *bot.Bot) gumi.Handler {
 		}
 
 		name := ctx.Options.String("name")
+		if _, ok := user.FindGroupByName(name); !ok {
+			return messages.ErrGroupExistFail(name)
+		}
 
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 5*time.Second)
 		defer cancel()
 
 		_, err = b.Store.DeleteCrosspostGroup(reqCtx, user.ID, name)
+		if errors.Is(err, store.ErrGroupNotFound) {
+			return messages.ErrGroupExistFail(name)
+		}
+
 		if err := handleStoreError(err, messages.ErrDeleteGroup(name)); err != nil {
 			return err
 		}
@@ -628,6 +720,10 @@ func editParent(b *bot.Bot) gumi.Handler {
 		defer cancel()
 
 		_, err = b.Store.EditCrosspostParent(reqCtx, user.ID, name, dest)
+		if errors.Is(err, store.ErrGroupNotFound) {
+			return messages.ErrGroupExistFail(name)
+		}
+
 		if err := handleStoreError(err, messages.ErrUserEditParentFail(group.Parent, dest)); err != nil {
 			return err
 		}
@@ -645,7 +741,6 @@ func rename(b *bot.Bot) gumi.Handler {
 		}
 
 		var (
-			cmd  = "rename"
 			src  = ctx.Options.String("from")
 			dest = ctx.Options.String("to")
 		)
@@ -654,12 +749,23 @@ func rename(b *bot.Bot) gumi.Handler {
 			return messages.ErrGroupExistFail(src)
 		}
 
+		if _, ok := user.FindGroupByName(dest); ok {
+			return messages.ErrGroupAlreadyExists(dest)
+		}
+
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 5*time.Second)
 		defer cancel()
 
 		_, err = b.Store.RenameCrosspostGroup(reqCtx, user.ID, src, dest)
 		if err != nil {
-			return messages.ErrUserEditGroupFail(cmd, src, dest)
+			switch {
+			case errors.Is(err, store.ErrGroupAlreadyExists):
+				return messages.ErrGroupAlreadyExists(dest)
+			case errors.Is(err, store.ErrGroupNotFound):
+				return messages.ErrGroupExistFail(src)
+			default:
+				return err
+			}
 		}
 
 		return successMessage(ctx, messages.UserRenameSuccess(src, dest))
@@ -675,7 +781,6 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 		}
 
 		var (
-			cmd  = "copy"
 			src  = ctx.Options.String("from")
 			dest = ctx.Options.String("to")
 		)
@@ -683,6 +788,10 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 		group, ok := user.FindGroupByName(src)
 		if !ok {
 			return messages.ErrGroupExistFail(src)
+		}
+
+		if _, ok := user.FindGroupByName(dest); ok {
+			return messages.ErrGroupAlreadyExists(dest)
 		}
 
 		if group.IsPair {
@@ -734,7 +843,12 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 
 		_, err = b.Store.CreateCrosspostGroup(reqCtx, user.ID, newGroup)
 		if err != nil {
-			return messages.ErrUserEditGroupFail(cmd, src, dest)
+			switch {
+			case errors.Is(err, store.ErrGroupAlreadyExists):
+				return messages.ErrGroupAlreadyExists(dest)
+			default:
+				return err
+			}
 		}
 
 		return successMessage(
@@ -746,55 +860,64 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 
 func bookmarks(b *bot.Bot) gumi.Handler {
 	return func(ctx *gumi.Context) error {
-		reqCtx, cancel := context.WithTimeout(ctx.Context(), 5*time.Second)
-		defer cancel()
+		ch, hasCh := channelWithoutREST(ctx)
+		var allowNSFW, resolved bool
+		if hasCh {
+			if ch.Type() == discord.ChannelTypeDM {
+				allowNSFW, resolved = true, true
+			} else {
+				allowNSFW, resolved = isNSFWChannelCached(ctx, ch)
+			}
+		}
 
-		var (
-			limit  int64 = 1
-			order        = store.Descending
-			sortBy       = store.ByTime
-			mode         = store.BookmarkFilterSafe
-			filter       = store.ArtworkFilter{}
-		)
+		if !resolved {
+			if ctx.IsInteraction() {
+				if err := ctx.Defer(); err != nil {
+					return err
+				}
+			}
 
-		ch, err := ctx.Channel()
+			if !hasCh {
+				var err error
+				ch, err = ctx.Channel()
+				if err != nil {
+					return err
+				}
+			}
+
+			allowNSFW = ch.Type() == discord.ChannelTypeDM || isNSFWChannel(ctx, ch)
+		}
+
+		mode, err := parseBookmarkFilter(ctx.Options.String("mode"), allowNSFW)
 		if err != nil {
 			return err
 		}
 
-		allowNSFW := ch.Type() == discord.ChannelTypeDM || isNSFWChannel(ctx, ch)
-		if allowNSFW {
-			mode = store.BookmarkFilterAll
-		}
-
+		order := store.Descending
 		if ctx.Options.String("order") == "asc" {
 			order = store.Ascending
 		}
 
+		sortBy := store.ByTime
 		if ctx.Options.String("sort") == "popularity" {
 			sortBy = store.ByPopularity
 		}
 
-		switch ctx.Options.String("mode") {
-		case "all":
-			if !allowNSFW {
-				return messages.ErrNSFWOnly()
-			}
+		during := parseDuring(ctx.Options.String("during"))
 
-			mode = store.BookmarkFilterAll
-		case "sfw":
-			mode = store.BookmarkFilterSafe
-		case "nsfw":
-			if !allowNSFW {
-				return messages.ErrNSFWOnly()
+		if ctx.IsInteraction() {
+			if err := ctx.Defer(); err != nil {
+				return err
 			}
-
-			mode = store.BookmarkFilterUnsafe
 		}
 
-		filter.Time = parseDuring(ctx.Options.String("during"))
+		reqCtx, cancel := context.WithTimeout(ctx.Context(), 10*time.Second)
+		defer cancel()
 
-		bookmarks, err := b.Store.ListBookmarks(reqCtx, ctx.AuthorID().String(), mode, order)
+		bookmarks, err := b.Store.ListBookmarks(reqCtx, ctx.AuthorID().String(), mode, order, store.BookmarkListOptions{
+			Sort: sortBy,
+			Time: during,
+		})
 		if err != nil {
 			return err
 		}
@@ -803,57 +926,76 @@ func bookmarks(b *bot.Bot) gumi.Handler {
 			return messages.ErrUserNoBookmarks(ctx.AuthorID().String())
 		}
 
-		filter.IDs = make([]int, 0, limit)
-		for _, bookmark := range bookmarks {
-			if int64(len(filter.IDs)) == limit {
-				break
-			}
-
-			filter.IDs = append(filter.IDs, bookmark.ArtworkID)
-		}
-
-		opts := store.ArtworkSearchOptions{
-			Limit: limit,
-			Order: order,
-			Sort:  sortBy,
-		}
-
-		found, err := b.Store.SearchArtworks(reqCtx, filter, opts)
+		bookmarks, firstArtwork, err := firstBookmarkArtwork(reqCtx, b.Store, bookmarks)
 		if err != nil {
 			return err
 		}
 
-		pages := make([]*discord.Embed, len(bookmarks))
-		for ind, bookmark := range bookmarks {
-			artwork := arrays.Find(found, func(a *store.Artwork) bool { return a.ID == bookmark.ArtworkID })
-			if artwork == nil {
-				break
-			}
-
-			page := artworkToEmbed(artwork, firstArtworkImage(artwork), ind, len(bookmarks))
-			page.Fields = append(page.Fields, discord.EmbedField{
-				Name:   "NSFW",
-				Value:  strconv.FormatBool(bookmark.NSFW),
-				Inline: new(true),
-			})
-
-			pages[ind] = &page
+		if firstArtwork == nil {
+			return messages.ErrUserNoBookmarks(ctx.AuthorID().String())
 		}
 
-		w := widget.New(ctx.AuthorID(), pages)
-		w.WithCallback(func(_ widget.Action, i int) error {
-			if w.Pages[i] != nil {
-				return nil
-			}
+		pages := make([]*discord.Embed, len(bookmarks))
+		firstPage := bookmarkToEmbed(firstArtwork, bookmarks[0], 0, len(bookmarks))
+		pages[0] = &firstPage
 
-			return loadBookmarkPage(context.WithoutCancel(reqCtx), b, bookmarks, i, w.Pages)
-		})
+		w := widget.New(ctx.AuthorID(), pages).
+			WithLoader(func(loadCtx context.Context, page int) (*discord.Embed, error) {
+				return loadBookmarkPage(loadCtx, b, bookmarks, page)
+			}).
+			WithErrorHandler(func(err error) {
+				if b.Log != nil {
+					b.Log.With("error", err, "user_id", ctx.AuthorID()).Warn("failed to load bookmark page")
+				}
+			})
 
 		return serveWidget(ctx, b, w)
 	}
 }
 
-func loadBookmarkPage(ctx context.Context, b *bot.Bot, bookmarks []*store.Bookmark, i int, pages []*discord.Embed) error {
+func parseBookmarkFilter(raw string, allowNSFW bool) (store.BookmarkFilter, error) {
+	switch raw {
+	case "all":
+		if !allowNSFW {
+			return store.BookmarkFilterSafe, messages.ErrNSFWOnly()
+		}
+
+		return store.BookmarkFilterAll, nil
+	case "sfw":
+		return store.BookmarkFilterSafe, nil
+	case "nsfw":
+		if !allowNSFW {
+			return store.BookmarkFilterSafe, messages.ErrNSFWOnly()
+		}
+
+		return store.BookmarkFilterUnsafe, nil
+	default:
+		if allowNSFW {
+			return store.BookmarkFilterAll, nil
+		}
+
+		return store.BookmarkFilterSafe, nil
+	}
+}
+
+func firstBookmarkArtwork(ctx context.Context, st store.Store, bookmarks []*store.Bookmark) ([]*store.Bookmark, *store.Artwork, error) {
+	for len(bookmarks) > 0 {
+		art, err := st.Artwork(ctx, bookmarks[0].ArtworkID, "")
+		if errors.Is(err, store.ErrArtworkNotFound) || (err == nil && art == nil) {
+			bookmarks = bookmarks[1:]
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return bookmarks, art, nil
+	}
+
+	return nil, nil, nil
+}
+
+func loadBookmarkPage(ctx context.Context, b *bot.Bot, bookmarks []*store.Bookmark, i int) (*discord.Embed, error) {
 	artwork, err := b.Store.Artwork(ctx, bookmarks[i].ArtworkID, "")
 	if errors.Is(err, store.ErrArtworkNotFound) {
 		eb := embeds.NewBuilder()
@@ -861,33 +1003,36 @@ func loadBookmarkPage(ctx context.Context, b *bot.Bot, bookmarks []*store.Bookma
 			AddField("ID", strconv.Itoa(bookmarks[i].ArtworkID))
 
 		page := eb.Finalize()
-		pages[i] = &page
 
 		_, err := b.Store.DeleteBookmark(ctx, bookmarks[i])
 		if err != nil {
-			return fmt.Errorf("failed to delete unknown bookmark: %w", err)
+			return nil, fmt.Errorf("failed to delete unknown bookmark: %w", err)
 		}
 
-		return nil
+		return &page, nil
 	}
-
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if artwork == nil {
-		return messages.ErrArtworkNotFound(strconv.Itoa(bookmarks[i].ArtworkID))
+		return nil, messages.ErrArtworkNotFound(strconv.Itoa(bookmarks[i].ArtworkID))
 	}
 
-	page := artworkToEmbed(artwork, firstArtworkImage(artwork), i, len(bookmarks))
+	page := bookmarkToEmbed(artwork, bookmarks[i], i, len(bookmarks))
+
+	return &page, nil
+}
+
+func bookmarkToEmbed(artwork *store.Artwork, bookmark *store.Bookmark, ind, length int) discord.Embed {
+	page := artworkToEmbed(artwork, firstArtworkImage(artwork), ind, length)
 	page.Fields = append(page.Fields, discord.EmbedField{
 		Name:   "NSFW",
-		Value:  strconv.FormatBool(bookmarks[i].NSFW),
+		Value:  strconv.FormatBool(bookmark.NSFW),
 		Inline: new(true),
 	})
 
-	pages[i] = &page
-	return nil
+	return page
 }
 
 func showUserProfile(b *bot.Bot) gumi.Handler {
@@ -1053,28 +1198,48 @@ func firstArtworkImage(artwork *store.Artwork) string {
 }
 
 func artworkToEmbed(artwork *store.Artwork, image string, ind, length int) discord.Embed {
+	author := artwork.Author
+	if strings.TrimSpace(author) == "" {
+		author = "Unknown"
+	}
+
 	title := artwork.Title
-	if title == "" {
-		title = artwork.Author
+	if strings.TrimSpace(title) == "" {
+		title = author
 	}
 
 	if length > 1 {
 		title = fmt.Sprintf("[%v/%v] %v", ind+1, length, title)
 	}
 
+	title = truncateUTF16(title, maxEmbedTitleLen)
+
 	eb := embeds.NewBuilder()
 	eb.Title(title).URL(artwork.URL)
-	if len(artwork.Images) > 0 {
+	if image != "" {
 		eb.Image(image)
 	}
 
 	eb.AddField("ID", strconv.Itoa(artwork.ID), true).
-		AddField("Author", artwork.Author, true).
+		AddField("Author", truncateUTF16(author, maxEmbedFieldValueLen), true).
 		AddField("Bookmarks", strconv.Itoa(artwork.Favorites), true).
 		AddField("URL", messages.ClickHere(artwork.URL)).
 		Timestamp(artwork.CreatedAt)
 
 	return eb.Finalize()
+}
+
+func capEmbedDescription(msg string) string {
+	if utf16Len(msg) <= maxEmbedDescLen {
+		return msg
+	}
+
+	cut := truncateUTF16(msg, maxEmbedDescLen)
+	if idx := strings.LastIndex(cut, " • "); idx > 0 {
+		return cut[:idx] + " …"
+	}
+
+	return cut
 }
 
 func authorizeCrosspostChannel(ctx *gumi.Context, b *bot.Bot, ch discord.Channel) error {
@@ -1131,9 +1296,9 @@ func handleStoreError(err error, message ...error) error {
 	}
 }
 
-// successMessage builds and returns success message embed.
 func successMessage(ctx *gumi.Context, message string) error {
 	eb := embeds.NewBuilder()
-	eb.SuccessTemplate(message)
+	eb.SuccessTemplate(capEmbedDescription(message))
+
 	return ctx.Reply(gumi.Embed(eb.Finalize()))
 }

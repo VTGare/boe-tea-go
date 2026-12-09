@@ -22,6 +22,8 @@ type Bookmark struct {
 type BookmarkListOptions struct {
 	Limit int64
 	Skip  int64
+	Sort  ArtworkSort
+	Time  time.Duration
 }
 
 type BookmarkFilter int

@@ -72,16 +72,51 @@ func (p *settingsPanel) handle(ctx *gumi.ComponentContext) error {
 		return p.openModal(ctx, owner, arg)
 	}
 
-	reqCtx, cancel := context.WithTimeout(p.b.Context, 10*time.Second)
-	defer cancel()
-
-	guild, _, err := store.GetOrCreateGuild(reqCtx, p.b.Store, ctx.GuildID().String())
-	if err != nil {
-		return err
+	baseCtx := p.b.Context
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
 
-	section, err := p.apply(reqCtx, ctx, guild, action, arg)
-	if err != nil {
+	reqCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+	defer cancel()
+
+	if navigating {
+		guild, _, err := store.GetOrCreateGuild(reqCtx, p.b.Store, ctx.GuildID().String())
+		if err != nil {
+			return err
+		}
+
+		section, err := p.apply(reqCtx, ctx, guild, action, arg, nil)
+		if err != nil {
+			return err
+		}
+
+		return ctx.Update(p.view(ctx.Client, guild, owner).render(section))
+	}
+
+	var allChannels []channel
+	if action == "add" || action == "remove" {
+		var err error
+		allChannels, err = guildChannels(ctx.Client, ctx.GuildID())
+		if err != nil {
+			return err
+		}
+	}
+
+	var (
+		guild   *store.Guild
+		section string
+	)
+	if err := withGuildLock(ctx.GuildID(), func() error {
+		var err error
+		guild, _, err = store.GetOrCreateGuild(reqCtx, p.b.Store, ctx.GuildID().String())
+		if err != nil {
+			return err
+		}
+
+		section, err = p.apply(reqCtx, ctx, guild, action, arg, allChannels)
+		return err
+	}); err != nil {
 		return err
 	}
 
@@ -90,7 +125,7 @@ func (p *settingsPanel) handle(ctx *gumi.ComponentContext) error {
 
 // apply runs one panel action, changing guild in place, and returns the
 // section to show next.
-func (p *settingsPanel) apply(reqCtx context.Context, ctx *gumi.ComponentContext, guild *store.Guild, action, arg string) (string, error) {
+func (p *settingsPanel) apply(reqCtx context.Context, ctx *gumi.ComponentContext, guild *store.Guild, action, arg string, allChannels []channel) (string, error) {
 	value := ""
 	if values := ctx.Values(); len(values) > 0 {
 		value = values[0]
@@ -139,14 +174,12 @@ func (p *settingsPanel) apply(reqCtx context.Context, ctx *gumi.ComponentContext
 		_, err = applyLimit(guild, limit)
 		return "posting", save(err)
 	case "add", "remove":
-		all, err := guildChannels(ctx.Client, ctx.GuildID())
-		if err != nil {
-			return "", err
-		}
+		ids := expandArtChannels(allChannels, pickedChannels(allChannels, ctx.Values()))
 
-		ids := expandArtChannels(all, pickedChannels(all, ctx.Values()))
-
-		var updated *store.Guild
+		var (
+			updated *store.Guild
+			err     error
+		)
 		if action == "add" {
 			updated, err = p.b.Store.AddArtChannels(reqCtx, guild.ID, ids)
 		} else {

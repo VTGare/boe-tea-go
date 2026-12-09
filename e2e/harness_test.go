@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -227,13 +228,42 @@ func (h *harness) ensureGuild(ctx context.Context, mutate func(*store.Guild)) er
 		return errors.New("e2e: guild missing after ensure")
 	}
 
+	prevChannels := slices.Clone(g.ArtChannels)
+
 	if mutate != nil {
 		mutate(g)
 	}
 
-	_, err = h.store.UpdateGuild(ctx, g)
+	if _, err = h.store.UpdateGuild(ctx, g); err != nil {
+		return err
+	}
 
-	return err
+	var removed, added []string
+	for _, ch := range prevChannels {
+		if !slices.Contains(g.ArtChannels, ch) {
+			removed = append(removed, ch)
+		}
+	}
+
+	for _, ch := range g.ArtChannels {
+		if !slices.Contains(prevChannels, ch) {
+			added = append(added, ch)
+		}
+	}
+
+	if len(removed) > 0 {
+		if _, err = h.store.DeleteArtChannels(ctx, g.ID, removed); err != nil {
+			return err
+		}
+	}
+
+	if len(added) > 0 {
+		if _, err = h.store.AddArtChannels(ctx, g.ID, added); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (h *harness) ensureUser(ctx context.Context) error {

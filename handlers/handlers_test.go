@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,7 +17,9 @@ import (
 	"github.com/VTGare/boe-tea-go/post"
 	"github.com/VTGare/boe-tea-go/repost"
 	"github.com/VTGare/boe-tea-go/store"
+	"github.com/VTGare/gumi/v2"
 	"github.com/VTGare/gumi/v2/gumitest"
+	"github.com/VTGare/gumi/v2/middleware"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
@@ -813,5 +817,290 @@ var _ = Describe("OnThreadDelete", func() {
 		Expect(err).To(MatchError(repost.ErrNotFound))
 		Expect(st.deletedArtCh[guildID.String()]).To(Equal([]string{threadID.String()}))
 		Expect(st.guilds[guildID.String()].ArtChannels).To(Equal([]string{"200"}))
+	})
+})
+
+func firstEmbedDescription(body map[string]any) string {
+	embeds, _ := body["embeds"].([]any)
+	if len(embeds) == 0 {
+		return ""
+	}
+
+	first, _ := embeds[0].(map[string]any)
+	desc, _ := first["description"].(string)
+
+	return desc
+}
+
+func hasEphemeralFlag(body map[string]any) bool {
+	raw, ok := body["flags"].(float64)
+	if !ok {
+		return false
+	}
+
+	return discord.MessageFlags(raw).Has(discord.MessageFlagEphemeral)
+}
+
+var _ = Describe("OnError interaction responses", func() {
+	const (
+		ownerID snowflake.ID = 9001
+		userID  snowflake.ID = 4001
+	)
+
+	newRouter := func(cmds ...*gumi.Command) *gumi.Router {
+		b := &bot.Bot{Log: zap.NewNop().Sugar()}
+		r := gumi.New(gumi.Config{
+			Prefixes:     []string{"bt!"},
+			OwnerIDs:     []snowflake.ID{ownerID},
+			ErrorHandler: OnError(b),
+		})
+		r.Use(middleware.Recover())
+		r.MustRegister(cmds...)
+
+		return r
+	}
+
+	It("replies ephemerally on unresponded panic and edits deferred panic, while staying silent over prefix", func() {
+		r := newRouter(
+			&gumi.Command{
+				Name:        "boom",
+				Description: "panics immediately",
+				Handler: func(*gumi.Context) error {
+					panic("kaboom")
+				},
+			},
+			&gumi.Command{
+				Name:        "boomdefer",
+				Description: "defers then panics",
+				Handler: func(ctx *gumi.Context) error {
+					if err := ctx.Defer(); err != nil {
+						return err
+					}
+
+					panic("kaboom after defer")
+				},
+			},
+		)
+
+		client, rec := gumitest.NewClient()
+		r.HandleInteraction(gumitest.Command(userID, "boom").Event(client))
+		Expect(rec.ResponseTypes()).To(Equal([]discord.InteractionResponseType{discord.InteractionResponseTypeCreateMessage}))
+		Expect(rec.Responses()).To(HaveLen(1))
+		Expect(hasEphemeralFlag(rec.Responses()[0])).To(BeTrue())
+		Expect(firstEmbedDescription(rec.Responses()[0])).To(Equal(unexpectedCommandError))
+
+		client, rec = gumitest.NewClient()
+		r.HandleInteraction(gumitest.Command(userID, "boomdefer").Event(client))
+		Expect(rec.ResponseTypes()).To(Equal([]discord.InteractionResponseType{discord.InteractionResponseTypeDeferredCreateMessage}))
+		Expect(rec.Edits()).To(HaveLen(1))
+		Expect(firstEmbedDescription(rec.Edits()[0].Body)).To(Equal(unexpectedCommandError))
+
+		client, rec = gumitest.NewClient()
+		r.HandleMessage(gumitest.Message(client, gumitest.GuildID, gumitest.ChannelID, userID, "bt!boom"))
+		Expect(rec.Requests()).To(BeEmpty())
+	})
+
+	It("replies to unhandled non-user errors on unresponded and deferred slash interactions, while staying silent over prefix", func() {
+		r := newRouter(
+			&gumi.Command{
+				Name:        "fail",
+				Description: "returns unexpected error",
+				Handler: func(*gumi.Context) error {
+					return errors.New("db exploded")
+				},
+			},
+			&gumi.Command{
+				Name:        "faildefer",
+				Description: "defers then returns unexpected error",
+				Defer:       true,
+				Handler: func(*gumi.Context) error {
+					return errors.New("db exploded after defer")
+				},
+			},
+		)
+
+		client, rec := gumitest.NewClient()
+		r.HandleInteraction(gumitest.Command(userID, "fail").Event(client))
+		Expect(rec.ResponseTypes()).To(Equal([]discord.InteractionResponseType{discord.InteractionResponseTypeCreateMessage}))
+		Expect(rec.Responses()).To(HaveLen(1))
+		Expect(hasEphemeralFlag(rec.Responses()[0])).To(BeTrue())
+		Expect(firstEmbedDescription(rec.Responses()[0])).To(Equal(unexpectedCommandError))
+
+		client, rec = gumitest.NewClient()
+		r.HandleInteraction(gumitest.Command(userID, "faildefer").Event(client))
+		Expect(rec.ResponseTypes()).To(Equal([]discord.InteractionResponseType{discord.InteractionResponseTypeDeferredCreateMessage}))
+		Expect(rec.Edits()).To(HaveLen(1))
+		Expect(firstEmbedDescription(rec.Edits()[0].Body)).To(Equal(unexpectedCommandError))
+
+		client, rec = gumitest.NewClient()
+		r.HandleMessage(gumitest.Message(client, gumitest.GuildID, gumitest.ChannelID, userID, "bt!fail"))
+		Expect(rec.Requests()).To(BeEmpty())
+	})
+
+	It("replies to unrecognized artwork errors on deferred slash interactions instead of hanging", func() {
+		prov := &countingProvider{art: &reactionStubArtwork{id: "1", url: "https://example.com/art/1"}}
+		_, unknownArtErr := artworks.WrapError(prov, func() (artworks.Artwork, error) {
+			return nil, errors.New("upstream 502")
+		})
+
+		r := newRouter(
+			&gumi.Command{
+				Name:        "share",
+				Description: "simulates deferred /share failure",
+				Handler: func(ctx *gumi.Context) error {
+					if ctx.IsInteraction() {
+						if err := ctx.Defer(); err != nil {
+							return err
+						}
+					}
+
+					return unknownArtErr
+				},
+			},
+		)
+
+		client, rec := gumitest.NewClient()
+		r.HandleInteraction(gumitest.Command(userID, "share").Event(client))
+		Expect(rec.ResponseTypes()).To(Equal([]discord.InteractionResponseType{discord.InteractionResponseTypeDeferredCreateMessage}))
+		Expect(rec.Edits()).To(HaveLen(1))
+		Expect(firstEmbedDescription(rec.Edits()[0].Body)).To(Equal(unexpectedCommandError))
+
+		client, rec = gumitest.NewClient()
+		r.HandleMessage(gumitest.Message(client, gumitest.GuildID, gumitest.ChannelID, userID, "bt!share"))
+		Expect(rec.Requests()).To(BeEmpty())
+	})
+
+	DescribeTable("check errors reply ephemerally on slash interactions and stay silent over prefix",
+		func(cmd *gumi.Command, inDM bool, wantMsg string) {
+			r := newRouter(cmd)
+
+			client, rec := gumitest.NewClient()
+			inter := gumitest.Command(userID, cmd.Name)
+			if inDM {
+				inter = inter.InDM(gumitest.ChannelID)
+			}
+
+			r.HandleInteraction(inter.Event(client))
+			Expect(rec.ResponseTypes()).To(Equal([]discord.InteractionResponseType{discord.InteractionResponseTypeCreateMessage}))
+			Expect(rec.Responses()).To(HaveLen(1))
+			Expect(hasEphemeralFlag(rec.Responses()[0])).To(BeTrue())
+			Expect(firstEmbedDescription(rec.Responses()[0])).To(Equal(wantMsg))
+
+			client, rec = gumitest.NewClient()
+			guildID := gumitest.GuildID
+			if inDM {
+				guildID = 0
+			}
+
+			r.HandleMessage(gumitest.Message(client, guildID, gumitest.ChannelID, userID, "bt!"+cmd.Name))
+			Expect(rec.Requests()).To(BeEmpty())
+		},
+		Entry("guild_only in DM",
+			&gumi.Command{Name: "guildcmd", Description: "guild only", Checks: []gumi.Check{gumi.GuildOnly}, Handler: func(*gumi.Context) error { return nil }},
+			true,
+			"This command can only be used in a server.",
+		),
+		Entry("dm_only in guild",
+			&gumi.Command{Name: "dmcmd", Description: "dm only", Checks: []gumi.Check{gumi.DMOnly}, Handler: func(*gumi.Context) error { return nil }},
+			false,
+			"This command can only be used in DMs.",
+		),
+		Entry("silent OwnerOnly check",
+			&gumi.Command{Name: "ownercmd", Description: "owner only", Checks: []gumi.Check{gumi.OwnerOnly}, Handler: func(*gumi.Context) error { return nil }},
+			false,
+			"You don't have permission to use this command.",
+		),
+	)
+})
+
+var _ = Describe("Bookmark DM copy", func() {
+	It("references /profile dm off when adding or removing a bookmark", func() {
+		const (
+			guildID   snowflake.ID = 1001
+			channelID snowflake.ID = 2001
+			dmChanID  snowflake.ID = 2099
+			messageID snowflake.ID = 3001
+			userID    snowflake.ID = 4001
+			artURL                 = "https://example.com/art/77"
+		)
+
+		st := newHandlerTestStore()
+		st.users[userID.String()] = &store.User{ID: userID.String(), DM: true}
+		st.artworksByKey["stub:77"] = &store.Artwork{ID: 77, URL: artURL, SourceKey: "stub:77"}
+
+		prov := &countingProvider{art: &reactionStubArtwork{id: "77", url: artURL}}
+		b := &bot.Bot{
+			Context:          context.Background(),
+			Log:              zap.NewNop().Sugar(),
+			Store:            st,
+			BannedUsers:      cache.NewTTL[string, struct{}](15*time.Second, 64),
+			ArtworkCache:     cache.NewTTL[string, artworks.Artwork](5*time.Minute, 64),
+			ArtworkProviders: []artworks.Provider{prov},
+		}
+
+		var dmDescs []string
+		disgoClient, _ := gumitest.NewClient()
+		disgoClient.Rest.HTTPClient().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.URL.Path == "/api/v10/channels/"+channelID.String()+"/messages/"+messageID.String():
+				return jsonResponse(req, map[string]any{
+					"id":         messageID.String(),
+					"channel_id": channelID.String(),
+					"content":    artURL,
+					"timestamp":  gumitest.Timestamp,
+					"author":     map[string]any{"id": userID.String(), "username": "alice"},
+				}), nil
+			case req.URL.Path == "/api/v10/users/"+userID.String():
+				return jsonResponse(req, map[string]any{"id": userID.String(), "username": "alice", "bot": false}), nil
+			case req.URL.Path == "/api/v10/users/@me/channels":
+				return jsonResponse(req, map[string]any{"id": dmChanID.String(), "type": discord.ChannelTypeDM}), nil
+			case req.Method == http.MethodPost && req.URL.Path == "/api/v10/channels/"+dmChanID.String()+"/messages":
+				var payload map[string]any
+				Expect(json.NewDecoder(req.Body).Decode(&payload)).To(Succeed())
+				dmDescs = append(dmDescs, firstEmbedDescription(payload))
+
+				return jsonResponse(req, map[string]any{
+					"id":         "9000",
+					"channel_id": dmChanID.String(),
+					"timestamp":  gumitest.Timestamp,
+					"author":     map[string]any{"id": gumitest.BotID.String(), "username": "bot"},
+				}), nil
+			default:
+				return jsonResponse(req, make(map[string]any)), nil
+			}
+		})
+
+		gid := guildID
+		emoji := "💖"
+		OnReactionAdd(b)(&events.MessageReactionAdd{
+			GenericReaction: &events.GenericReaction{
+				GenericEvent: events.NewGenericEvent(disgoClient, 0, 0),
+				UserID:       userID,
+				ChannelID:    channelID,
+				MessageID:    messageID,
+				GuildID:      &gid,
+				Emoji:        discord.PartialEmoji{Name: &emoji},
+			},
+			Member: &discord.Member{
+				User: discord.User{ID: userID, Username: "alice", Bot: false},
+			},
+		})
+
+		OnReactionRemove(b)(&events.MessageReactionRemove{
+			GenericReaction: &events.GenericReaction{
+				GenericEvent: events.NewGenericEvent(disgoClient, 0, 0),
+				UserID:       userID,
+				ChannelID:    channelID,
+				MessageID:    messageID,
+				GuildID:      &gid,
+				Emoji:        discord.PartialEmoji{Name: &emoji},
+			},
+		})
+
+		Expect(dmDescs).To(HaveLen(2))
+		for _, desc := range dmDescs {
+			Expect(desc).To(ContainSubstring("`/profile dm off`"))
+			Expect(desc).NotTo(ContainSubstring("bt!userset"))
+		}
 	})
 })

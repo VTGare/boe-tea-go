@@ -15,8 +15,9 @@ type GuildStore interface {
 	// CreateGuild creates the guild with defaults.
 	CreateGuild(ctx context.Context, guildID string) (*Guild, error)
 
-	// UpdateGuild replaces the guild. A missing guild reports
-	// ErrGuildNotFound.
+	// UpdateGuild updates guild settings and leaves ArtChannels unchanged.
+	// Use AddArtChannels and DeleteArtChannels to change art channels. A
+	// missing guild reports ErrGuildNotFound.
 	UpdateGuild(ctx context.Context, guild *Guild) (*Guild, error)
 
 	// AddArtChannels adds channels, ignoring ones already present. A

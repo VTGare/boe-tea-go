@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -14,9 +15,55 @@ import (
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/VTGare/gumi/v2"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/snowflake/v2"
 )
 
-const successColor = 0x3ba55c
+const (
+	successColor     = 0x3ba55c
+	guildLockStripes = 256
+)
+
+var (
+	guildContexts = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
+	guildLocks    [guildLockStripes]sync.Mutex
+)
+
+// Discord snowflakes often have zero low bits, so mix the timestamp bits into
+// the top byte with Fibonacci hashing before indexing the lock stripes.
+func guildLockStripe(guildID snowflake.ID) int {
+	const fibMultiplier uint64 = 11400714819323198485
+	return int((uint64(guildID) * fibMultiplier) >> 56)
+}
+
+func withGuildLock(guildID snowflake.ID, fn func() error) error {
+	mu := &guildLocks[guildLockStripe(guildID)]
+	mu.Lock()
+	defer mu.Unlock()
+
+	return fn()
+}
+
+func updateGuild(ctx context.Context, s store.Store, guildID snowflake.ID, fn func(*store.Guild) error) (*store.Guild, error) {
+	var updated *store.Guild
+	err := withGuildLock(guildID, func() error {
+		guild, _, err := store.GetOrCreateGuild(ctx, s, guildID.String())
+		if err != nil {
+			return err
+		}
+
+		if err := fn(guild); err != nil {
+			return err
+		}
+
+		updated, err = s.UpdateGuild(ctx, guild)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return updated, nil
+}
 
 func canManage(perms discord.Permissions) bool {
 	return perms&(discord.PermissionAdministrator|discord.PermissionManageGuild) != 0
@@ -326,7 +373,9 @@ func settingsGroup(b *bot.Bot) []*gumi.Command {
 		Description: "Shows server settings with controls to change them.",
 		Checks:      []gumi.Check{gumi.GuildOnly},
 		Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
+		Defer:       true,
 		Ephemeral:   true,
+		Contexts:    guildContexts,
 		Examples:    []string{"settings"},
 		Handler:     panel.open,
 		Components:  panel.handle,
@@ -411,13 +460,17 @@ func setCommand(b *bot.Bot, spec *settingsSpec) *gumi.Command {
 		})
 	}
 
+	manageGuild := discord.PermissionManageGuild
+
 	return &gumi.Command{
-		Name:        "set",
-		Category:    "Settings",
-		Description: "Changes one server setting.",
-		Checks:      []gumi.Check{gumi.GuildOnly, gumi.HasPermissions(discord.PermissionManageGuild)},
-		Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
-		Subcommands: subs,
+		Name:                     "set",
+		Category:                 "Settings",
+		Description:              "Changes one server setting.",
+		Checks:                   []gumi.Check{gumi.GuildOnly, gumi.HasPermissions(discord.PermissionManageGuild)},
+		Cooldown:                 gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
+		DefaultMemberPermissions: &manageGuild,
+		Contexts:                 guildContexts,
+		Subcommands:              subs,
 	}
 }
 
@@ -426,17 +479,13 @@ func changeGuild(ctx *gumi.Context, b *bot.Bot, change func(*store.Guild) (setti
 	reqCtx, cancel := context.WithTimeout(ctx.Context(), 10*time.Second)
 	defer cancel()
 
-	guild, _, err := store.GetOrCreateGuild(reqCtx, b.Store, ctx.GuildID().String())
-	if err != nil {
+	var c settingChange
+	_, err := updateGuild(reqCtx, b.Store, ctx.GuildID(), func(guild *store.Guild) error {
+		var err error
+		c, err = change(guild)
 		return err
-	}
-
-	c, err := change(guild)
+	})
 	if err != nil {
-		return err
-	}
-
-	if _, err := b.Store.UpdateGuild(reqCtx, guild); err != nil {
 		return err
 	}
 

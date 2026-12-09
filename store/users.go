@@ -2,8 +2,14 @@ package store
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
+)
+
+var (
+	ErrGroupNotFound      = errors.New("store: crosspost group not found")
+	ErrGroupAlreadyExists = errors.New("store: crosspost group already exists")
 )
 
 type UserStore interface {

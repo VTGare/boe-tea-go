@@ -99,13 +99,6 @@ func memesGroup(b *bot.Bot) []*gumi.Command {
 			Handler:     gamba(b),
 		},
 		{
-			Name:        "cake",
-			Category:    "Memes",
-			Description: "Local God eats cake",
-			Examples:    []string{"cake"},
-			Handler:     cake(b),
-		},
-		{
 			Name:        "frenzy",
 			Category:    "Memes",
 			Description: "The moon is red.",
@@ -206,17 +199,6 @@ func gamba(*bot.Bot) gumi.Handler {
 		}
 
 		return ctx.Reply(gumi.Text(text))
-	}
-}
-
-func cake(*bot.Bot) gumi.Handler {
-	return func(ctx *gumi.Context) error {
-		eb := embeds.NewBuilder()
-		eb.Title("Local God eats cake").
-			Description("🙏🍰").
-			Image("https://cdn.discordapp.com/attachments/1129829799179853914/1160609012115578970/haruhi-haruhi-suzumiya.gif")
-
-		return ctx.Reply(gumi.Embed(eb.Finalize()))
 	}
 }
 

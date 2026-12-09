@@ -173,14 +173,16 @@ func artwork(b *bot.Bot) gumi.Handler {
 			return messages.ErrArtworkNotFound(arg)
 		}
 
-		embeds := make([]discord.Embed, 0, len(artwork.Images))
-		for _, image := range artwork.Images {
-			embed := artworkToEmbed(artwork, image, 0, 1)
-
-			embeds = append(embeds, embed)
+		pages := make([]discord.Embed, 0, max(1, len(artwork.Images)))
+		if len(artwork.Images) == 0 {
+			pages = append(pages, artworkToEmbed(artwork, "", 0, 1))
+		} else {
+			for _, image := range artwork.Images {
+				pages = append(pages, artworkToEmbed(artwork, image, 0, 1))
+			}
 		}
 
-		return replyPages(ctx, b, embeds)
+		return replyPages(ctx, b, pages)
 	}
 }
 
@@ -385,6 +387,12 @@ func leaderboard(b *bot.Bot) gumi.Handler {
 			return messages.ErrLimitTooHigh(limit)
 		}
 
+		if ctx.IsInteraction() {
+			if err := ctx.Defer(); err != nil {
+				return err
+			}
+		}
+
 		filter := store.ArtworkFilter{Time: parseDuring(ctx.Options.String("during"))}
 		opts := store.ArtworkSearchOptions{
 			Limit: limit,
@@ -429,6 +437,12 @@ func search(b *bot.Bot) gumi.Handler {
 
 		if limit > 100 {
 			return messages.ErrLimitTooHigh(limit)
+		}
+
+		if ctx.IsInteraction() {
+			if err := ctx.Defer(); err != nil {
+				return err
+			}
 		}
 
 		order := store.Descending

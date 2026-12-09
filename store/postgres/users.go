@@ -97,7 +97,7 @@ func (u *userStore) CreateCrosspostGroup(ctx context.Context, userID string, gro
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
-			return u.loadUser(ctx, userID)
+			return nil, store.ErrGroupAlreadyExists
 		}
 
 		return nil, err
@@ -122,7 +122,7 @@ func (u *userStore) CreateCrosspostPair(ctx context.Context, userID string, pair
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
-			return u.loadUser(ctx, userID)
+			return nil, store.ErrGroupAlreadyExists
 		}
 
 		return nil, err
@@ -132,53 +132,90 @@ func (u *userStore) CreateCrosspostPair(ctx context.Context, userID string, pair
 }
 
 func (u *userStore) DeleteCrosspostGroup(ctx context.Context, userID, group string) (*store.User, error) {
-	_, err := u.pool.Exec(ctx, `DELETE FROM user_groups WHERE user_id=$1 AND name=$2`, userID, group)
+	tag, err := u.pool.Exec(ctx, `DELETE FROM user_groups WHERE user_id=$1 AND name=$2`, userID, group)
 	if err != nil {
 		return nil, err
+	}
+
+	if tag.RowsAffected() == 0 {
+		return nil, store.ErrGroupNotFound
 	}
 
 	return u.loadUser(ctx, userID)
 }
 
 func (u *userStore) RenameCrosspostGroup(ctx context.Context, userID, group, rename string) (*store.User, error) {
-	_, err := u.pool.Exec(ctx, `UPDATE user_groups SET name=$3 WHERE user_id=$1 AND name=$2`, userID, group, rename)
+	tag, err := u.pool.Exec(ctx, `UPDATE user_groups SET name=$3 WHERE user_id=$1 AND name=$2`, userID, group, rename)
 	if err != nil {
 		if isUniqueViolation(err) {
-			return u.loadUser(ctx, userID)
+			return nil, store.ErrGroupAlreadyExists
 		}
 
 		return nil, err
+	}
+
+	if tag.RowsAffected() == 0 {
+		return nil, store.ErrGroupNotFound
 	}
 
 	return u.loadUser(ctx, userID)
 }
 
 func (u *userStore) AddCrosspostChannel(ctx context.Context, userID, group, child string) (*store.User, error) {
-	_, err := u.pool.Exec(ctx, `UPDATE user_groups SET children = children || $3::text
-		WHERE user_id=$1 AND name=$2 AND NOT ($3 = ANY(children))`, userID, group, child,
+	tag, err := u.pool.Exec(ctx, `UPDATE user_groups
+		SET children = CASE
+			WHEN $3 = ANY(children) THEN children
+			ELSE children || $3::text
+		END
+		WHERE user_id = $1 AND name = $2`, userID, group, child,
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if tag.RowsAffected() == 0 {
+		return nil, u.missingGroupErr(ctx, userID)
 	}
 
 	return u.loadUser(ctx, userID)
 }
 
 func (u *userStore) DeleteCrosspostChannel(ctx context.Context, userID, group, child string) (*store.User, error) {
-	_, err := u.pool.Exec(ctx, `UPDATE user_groups SET children = array_remove(children, $3)
-		WHERE user_id=$1 AND name=$2`, userID, group, child,
+	tag, err := u.pool.Exec(ctx, `UPDATE user_groups SET children = array_remove(children, $3)
+		WHERE user_id = $1 AND name = $2`, userID, group, child,
 	)
 	if err != nil {
 		return nil, err
 	}
 
+	if tag.RowsAffected() == 0 {
+		return nil, u.missingGroupErr(ctx, userID)
+	}
+
 	return u.loadUser(ctx, userID)
 }
 
+func (u *userStore) missingGroupErr(ctx context.Context, userID string) error {
+	var exists bool
+	if err := u.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, userID).Scan(&exists); err != nil {
+		return err
+	}
+
+	if !exists {
+		return store.ErrUserNotFound
+	}
+
+	return store.ErrGroupNotFound
+}
+
 func (u *userStore) EditCrosspostParent(ctx context.Context, userID, group, parent string) (*store.User, error) {
-	_, err := u.pool.Exec(ctx, `UPDATE user_groups SET parent=$3 WHERE user_id=$1 AND name=$2`, userID, group, parent)
+	tag, err := u.pool.Exec(ctx, `UPDATE user_groups SET parent=$3 WHERE user_id=$1 AND name=$2`, userID, group, parent)
 	if err != nil {
 		return nil, err
+	}
+
+	if tag.RowsAffected() == 0 {
+		return nil, store.ErrGroupNotFound
 	}
 
 	return u.loadUser(ctx, userID)

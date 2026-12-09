@@ -5,21 +5,24 @@ import (
 	"net/url"
 )
 
+const maxSauceNotFoundDescLen = 4096
+
 func SauceNotFound(uri string) error {
-	ascii2d := NamedLink(
-		"• ascii2d",
-		"https://ascii2d.net/search/url/"+url.QueryEscape(uri),
+	const (
+		header      = "Sorry, Boe Tea couldn't find the source, follow one of the links below to use other methods:\n"
+		asciiPrefix = "https://ascii2d.net/search/url/"
 	)
 
 	google := NamedLink("• Google Image Search", "https://www.google.com/imghp")
+	ascii2d := NamedLink("• ascii2d", asciiPrefix+url.QueryEscape(uri))
 
-	return newUserError(
-		fmt.Sprintf(
-			"Sorry, Boe Tea couldn't find the source, follow one of the links below to use other methods:\n%v\n%v",
-			ascii2d,
-			google,
-		),
-	)
+	desc := fmt.Sprintf("%s%s\n%s", header, ascii2d, google)
+	if len(desc) > maxSauceNotFoundDescLen {
+		ascii2d = NamedLink("• ascii2d", "https://ascii2d.net/")
+		desc = fmt.Sprintf("%s%s\n%s", header, ascii2d, google)
+	}
+
+	return newUserError(desc)
 }
 
 func SauceNoImage() error {
@@ -39,7 +42,7 @@ func SauceRateLimit() error {
 }
 
 func SauceError(err error) error {
-	msg := fmt.Sprintf("SauceNAO returned an error. Please report it to the developer using with `bt!feedback command`.\n```\n%v\n```", err)
+	msg := fmt.Sprintf("SauceNAO returned an error. Please report it to the developer using `/feedback`.\n```\n%v\n```", err)
 	return newUserError(msg, err)
 }
 

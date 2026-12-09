@@ -72,6 +72,7 @@ type artworkSearchStubStore struct {
 	called     bool
 	lastFilter store.ArtworkFilter
 	lastOpts   store.ArtworkSearchOptions
+	artwork    *store.Artwork
 }
 
 func (s *artworkSearchStubStore) SearchArtworks(_ context.Context, filter store.ArtworkFilter, opts ...store.ArtworkSearchOptions) ([]*store.Artwork, error) {
@@ -84,6 +85,14 @@ func (s *artworkSearchStubStore) SearchArtworks(_ context.Context, filter store.
 	return nil, nil
 }
 
+func (s *artworkSearchStubStore) Artwork(_ context.Context, _ int, _ string) (*store.Artwork, error) {
+	if s.artwork == nil {
+		return nil, store.ErrArtworkNotFound
+	}
+
+	return s.artwork, nil
+}
+
 var _ = Describe("leaderboard and search commands", func() {
 	const (
 		guildID   snowflake.ID = 2000
@@ -92,6 +101,7 @@ var _ = Describe("leaderboard and search commands", func() {
 
 	var (
 		client  *disgobot.Client
+		rec     *gumitest.Recorder
 		st      *artworkSearchStubStore
 		router  *gumi.Router
 		lastErr error
@@ -99,7 +109,7 @@ var _ = Describe("leaderboard and search commands", func() {
 	)
 
 	BeforeEach(func() {
-		client, _ = gumitest.NewClient()
+		client, rec = gumitest.NewClient()
 		st = &artworkSearchStubStore{}
 		lastErr = nil
 
@@ -168,7 +178,7 @@ var _ = Describe("leaderboard and search commands", func() {
 		Entry("search negative", "bt!search artist -5"),
 	)
 
-	It("preserves dollar signs in search queries", func() {
+	It("preserves dollar signs in search queries and defers slash requests after validating limit", func() {
 		nextUID++
 		ev := gumitest.Command(nextUID, "search",
 			gumitest.String("query", "$100"),
@@ -180,6 +190,54 @@ var _ = Describe("leaderboard and search commands", func() {
 		Expect(st.called).To(BeTrue())
 		Expect(st.lastFilter.Query).To(Equal("$100"))
 		Expect(st.lastOpts.Limit).To(Equal(int64(10)))
+		Expect(rec.ResponseTypes()).To(ContainElement(discord.InteractionResponseTypeDeferredCreateMessage))
+	})
+
+	It("defers /leaderboard after validating limit and rejects invalid limits without deferring", func() {
+		nextUID++
+		bad := gumitest.Command(nextUID, "leaderboard", gumitest.Int("limit", 0)).
+			InGuild(guildID, channelID).Event(client)
+		router.HandleInteraction(bad)
+
+		Expect(lastErr).To(HaveOccurred())
+		Expect(st.called).To(BeFalse())
+		Expect(rec.ResponseTypes()).To(BeEmpty())
+
+		lastErr = nil
+		nextUID++
+		good := gumitest.Command(nextUID, "leaderboard", gumitest.Int("limit", 5)).
+			InGuild(guildID, channelID).Event(client)
+		router.HandleInteraction(good)
+
+		Expect(lastErr).NotTo(HaveOccurred())
+		Expect(st.called).To(BeTrue())
+		Expect(rec.ResponseTypes()).To(ContainElement(discord.InteractionResponseTypeDeferredCreateMessage))
+	})
+
+	It("returns a valid embed for /artwork when the artwork has no images", func() {
+		st.artwork = &store.Artwork{
+			ID:     77,
+			Title:  "No Image Art",
+			Author: "Artist",
+			URL:    "https://example.com/77",
+			Images: nil,
+		}
+
+		nextUID++
+		ev := gumitest.Command(nextUID, "artwork", gumitest.String("query", "77")).
+			InGuild(guildID, channelID).Event(client)
+		router.HandleInteraction(ev)
+
+		Expect(lastErr).NotTo(HaveOccurred())
+		Expect(rec.Responses()).To(HaveLen(1))
+
+		embeds, ok := rec.Responses()[0]["embeds"].([]any)
+		Expect(ok).To(BeTrue())
+		Expect(embeds).To(HaveLen(1))
+
+		emb := embeds[0].(map[string]any)
+		Expect(emb["title"]).To(Equal("No Image Art"))
+		Expect(emb).NotTo(HaveKey("image"))
 	})
 })
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/VTGare/boe-tea-go/store/postgres"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -42,6 +43,19 @@ var _ = Describe("Postgres store", func() {
 		admin, err := pgxpool.New(ctx, testDSN())
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(admin.Close)
+
+		// Share the migration advisory lock so parallel integration packages do
+		// not race on pg_trgm creation.
+		err = pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7241503)`); err != nil {
+				return err
+			}
+
+			_, err := tx.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public`)
+
+			return err
+		})
+		Expect(err).NotTo(HaveOccurred())
 
 		_, err = admin.Exec(ctx, `DROP SCHEMA IF EXISTS repost_it CASCADE; CREATE SCHEMA repost_it`)
 		Expect(err).NotTo(HaveOccurred())

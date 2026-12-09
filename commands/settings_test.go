@@ -1,13 +1,17 @@
 package commands
 
 import (
+	"context"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/VTGare/boe-tea-go/bot"
 	"github.com/VTGare/boe-tea-go/store"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/snowflake/v2"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -262,5 +266,146 @@ var _ = Describe("Art channels", func() {
 	It("summarises changes with skipped channels", func() {
 		e := channelsChangedEmbed(true, []string{"a"}, []string{"b"})
 		Expect(e.Description).To(Equal("**Added 1 art channel**\n<#a>\n-# <#b> already art channels"))
+	})
+
+	It("caps channelsChangedEmbed description at 4096 chars on 250 channels", func() {
+		changed := make([]string, 250)
+		skipped := make([]string, 250)
+		for i := range 250 {
+			changed[i] = strconv.Itoa(1000000000000000000 + i)
+			skipped[i] = strconv.Itoa(2000000000000000000 + i)
+		}
+
+		onlyChanged := channelsChangedEmbed(true, changed, nil)
+		Expect(len(onlyChanged.Description)).To(BeNumerically("<=", maxChannelsDescLen))
+		Expect(onlyChanged.Description).To(ContainSubstring("more)"))
+
+		both := channelsChangedEmbed(false, changed, skipped)
+		Expect(len(both.Description)).To(BeNumerically("<=", maxChannelsDescLen))
+		Expect(both.Description).To(ContainSubstring("more)"))
+		Expect(both.Description).To(ContainSubstring("weren't art channels"))
+	})
+})
+
+type fakeGuildStore struct {
+	store.Store
+	mu     sync.Mutex
+	guilds map[string]*store.Guild
+	delay  time.Duration
+}
+
+func cloneGuild(g *store.Guild) *store.Guild {
+	cp := *g
+	cp.DisabledProviders = slices.Clone(g.DisabledProviders)
+	cp.ArtChannels = slices.Clone(g.ArtChannels)
+	return &cp
+}
+
+func (f *fakeGuildStore) Guild(_ context.Context, guildID string) (*store.Guild, error) {
+	f.mu.Lock()
+	g, ok := f.guilds[guildID]
+	var out *store.Guild
+	if ok {
+		out = cloneGuild(g)
+	}
+	f.mu.Unlock()
+
+	if !ok {
+		return nil, store.ErrGuildNotFound
+	}
+
+	return out, nil
+}
+
+func (f *fakeGuildStore) CreateGuild(_ context.Context, guildID string) (*store.Guild, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	g := store.DefaultGuild(guildID)
+	f.guilds[guildID] = cloneGuild(g)
+	return g, nil
+}
+
+func (f *fakeGuildStore) UpdateGuild(_ context.Context, guild *store.Guild) (*store.Guild, error) {
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.guilds[guild.ID] = cloneGuild(guild)
+	return cloneGuild(guild), nil
+}
+
+var _ = Describe("Concurrent guild updates", func() {
+	It("serializes concurrent updateGuild calls for the same guild without losing updates", func() {
+		fs := &fakeGuildStore{
+			guilds: make(map[string]*store.Guild),
+			delay:  2 * time.Millisecond,
+		}
+		const guildID snowflake.ID = 123456789
+
+		var wg sync.WaitGroup
+		wg.Add(4)
+
+		go func() {
+			defer wg.Done()
+			_, err := updateGuild(context.Background(), fs, guildID, func(g *store.Guild) error {
+				g.Prefix = "!"
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+		}()
+
+		go func() {
+			defer wg.Done()
+			_, err := updateGuild(context.Background(), fs, guildID, func(g *store.Guild) error {
+				g.Posting.Limit = 25
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+		}()
+
+		go func() {
+			defer wg.Done()
+			_, err := updateGuild(context.Background(), fs, guildID, func(g *store.Guild) error {
+				g.Posting.Tags = false
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+		}()
+
+		go func() {
+			defer wg.Done()
+			_, err := updateGuild(context.Background(), fs, guildID, func(g *store.Guild) error {
+				g.Posting.Reactions = true
+				return nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+		}()
+
+		wg.Wait()
+
+		got, err := fs.Guild(context.Background(), guildID.String())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Prefix).To(Equal("!"))
+		Expect(got.Posting.Limit).To(Equal(25))
+		Expect(got.Posting.Tags).To(BeFalse())
+		Expect(got.Posting.Reactions).To(BeTrue())
+	})
+
+	It("distributes realistic Discord snowflakes with zero low bits across lock stripes", func() {
+		seen := make(map[int]struct{})
+		const baseTS uint64 = 300000000000
+		for i := range uint64(512) {
+			id := snowflake.ID((baseTS + i) << 22)
+			stripe := guildLockStripe(id)
+			Expect(stripe).To(BeNumerically(">=", 0))
+			Expect(stripe).To(BeNumerically("<", len(guildLocks)))
+			seen[stripe] = struct{}{}
+		}
+
+		Expect(len(seen)).To(BeNumerically(">", 150))
 	})
 })

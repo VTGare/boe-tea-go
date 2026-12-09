@@ -1,7 +1,7 @@
 package commands
 
 import (
-	"strings"
+	"fmt"
 
 	"github.com/VTGare/boe-tea-go/bot"
 	"github.com/VTGare/boe-tea-go/internal/dgoutils"
@@ -12,11 +12,12 @@ import (
 func ownerGroup(b *bot.Bot) []*gumi.Command {
 	return []*gumi.Command{
 		{
-			Name:        "reply",
-			Category:    "Owner",
-			Description: "Owner's command to reply to feedback",
-			Checks:      []gumi.Check{gumi.OwnerOnly},
-			Hidden:      true,
+			Name:         "reply",
+			Category:     "Owner",
+			Description:  "Owner's command to reply to feedback",
+			Checks:       []gumi.Check{gumi.OwnerOnly},
+			Hidden:       true,
+			DisableSlash: true,
 			Options: []*gumi.Option{
 				gumi.String("user", "User to reply to").Require(),
 				gumi.String("message", "Reply text").Require().Greedy(),
@@ -36,7 +37,7 @@ func reply(b *bot.Bot) gumi.Handler {
 		}
 
 		eb := embeds.NewBuilder()
-		reply := ctx.Options.String("message")
+		reply := truncateUTF16(ctx.Options.String("message"), maxFeedbackDescRunes)
 
 		eb.Author("Feedback reply", "", b.AvatarURL()).
 			Description(reply)
@@ -50,14 +51,12 @@ func reply(b *bot.Bot) gumi.Handler {
 			imageName = att.Filename
 		}
 
-		if imageURL != "" && (strings.HasSuffix(imageName, "png") ||
-			strings.HasSuffix(imageName, "jpg") ||
-			strings.HasSuffix(imageName, "gif")) {
+		if imageURL != "" && hasImageExtension(imageName) {
 			eb.Image(imageURL)
 		}
 
 		if err := dgoutils.SendDM(ctx.Client, userID, eb.Finalize()); err != nil {
-			return err
+			return gumi.WrapUserError(fmt.Sprintf("Failed to send DM to user `%s`.", userID), err)
 		}
 
 		eb.Clear()

@@ -21,12 +21,16 @@ import (
 )
 
 var (
-	imageRegex      = regexp.MustCompile(`(?i)^https?://(?:[a-z0-9\-]+\.)+[a-z]{2,6}(?:/[^/#?]+)+\.(?:jpe?g|gif|png|webp)`)
+	imageRegex      = regexp.MustCompile(`(?i)(https?://(?:[a-z0-9\-]+\.)+[a-z]{2,6}(?:/[^/#?\s<>"'\[\]]+)+\.(?:jpe?g|gif|png|webp)(?:\?[^\s<>#"'()\[\]]*)?)(?:$|\s|[<>#"'()\[\]])`)
 	messageRefRegex = regexp.MustCompile(`(?i)https?://(?:(?:www|ptb|canary)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)`)
 	pximgRegex      = regexp.MustCompile(`(?i)https?://i\.pximg\.net/.+?/(\d+)(?:_p\d+)?(?:\.[a-z]+)?(?:$|[?#])`)
 )
 
-const sauceRequiredPerms = discord.PermissionViewChannel | discord.PermissionReadMessageHistory
+const (
+	sauceRequiredPerms  = discord.PermissionViewChannel | discord.PermissionReadMessageHistory
+	sauceMaxTitleRunes  = 256
+	sauceMaxExtLinksLen = 1024
+)
 
 func sourceGroup(b *bot.Bot) []*gumi.Command {
 	return []*gumi.Command{
@@ -37,7 +41,7 @@ func sourceGroup(b *bot.Bot) []*gumi.Command {
 			Description: "Search sauce on SauceNAO",
 			Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 5*time.Second),
 			Options: []*gumi.Option{
-				gumi.String("url", "Image URL or Discord message link").Greedy(),
+				gumi.String("url", "Image URL or Discord message link").Greedy().WithLength(1, 2000),
 				gumi.Attachment("image", "Image to look up"),
 				gumi.Boolean("private", "Only you can see the results").SlashOnly(),
 			},
@@ -76,70 +80,75 @@ func sauce(b *bot.Bot) gumi.Handler {
 			return err
 		}
 
-		if ctx.TargetMessage != nil {
-			if ctx.TargetMessage.ChannelID != ctx.ChannelID() ||
-				(ctx.TargetMessage.GuildID != nil && *ctx.TargetMessage.GuildID != ctx.GuildID()) {
-				targetGuildID := ctx.GuildID()
-				if ctx.TargetMessage.GuildID != nil {
-					targetGuildID = *ctx.TargetMessage.GuildID
-				}
-
-				if err := authorizeMessageAccess(ctx, targetGuildID, ctx.TargetMessage.ChannelID); err != nil {
-					return err
-				}
-			}
-
-			url, err := findImage(ctx, ctx.TargetMessage, nil)
-			if err != nil {
-				return err
-			}
-
-			if url == "" {
-				return messages.SauceNoImage()
-			}
-
-			return searchSauce(ctx, b, url)
+		imgURL, err := resolveSauceImage(ctx)
+		if err != nil {
+			return err
 		}
 
-		var (
-			imageURL string
-			url      string
-		)
-
-		if att := ctx.Options.Attachment("image"); att != nil {
-			imageURL = att.URL
-		}
-
-		query := ctx.Options.String("url")
-
-		switch {
-		case imageURL != "":
-			url = imageURL
-		case ctx.IsMessage():
-			var err error
-			url, err = findImage(ctx, ctx.Message, strings.Fields(query))
-			if err != nil {
-				return err
-			}
-		case query != "":
-			if imageRegex.MatchString(query) {
-				url = query
-			} else if ref, err := findImageMessageReference(ctx, query); err != nil {
-				var userErr *messages.UserErr
-				if errors.As(err, &userErr) {
-					return err
-				}
-			} else {
-				url = ref
-			}
-		}
-
-		if url == "" {
+		if imgURL == "" {
 			return messages.SauceNoImage()
 		}
 
-		return searchSauce(ctx, b, url)
+		return searchSauce(ctx, b, imgURL)
 	}
+}
+
+func resolveSauceImage(ctx *gumi.Context) (string, error) {
+	if ctx.TargetMessage != nil {
+		if ctx.TargetMessage.ChannelID != ctx.ChannelID() ||
+			(ctx.TargetMessage.GuildID != nil && *ctx.TargetMessage.GuildID != ctx.GuildID()) {
+			targetGuildID := ctx.GuildID()
+			if ctx.TargetMessage.GuildID != nil {
+				targetGuildID = *ctx.TargetMessage.GuildID
+			}
+
+			if err := authorizeMessageAccess(ctx, targetGuildID, ctx.TargetMessage.ChannelID); err != nil {
+				return "", err
+			}
+		}
+
+		imgURL := findDirectMessageImage(ctx.TargetMessage)
+		if imgURL == "" {
+			imgURL = findReferencedMessageImage(ctx, ctx.TargetMessage)
+		}
+
+		return imgURL, nil
+	}
+
+	var imageURL string
+	att := ctx.Options.Attachment("image")
+	if att != nil && isImageAttachment(*att) {
+		imageURL = att.URL
+	}
+
+	query := ctx.Options.String("url")
+
+	switch {
+	case imageURL != "":
+		return imageURL, nil
+	case ctx.IsMessage():
+		return findImage(ctx, ctx.Message, strings.Fields(query))
+	case query != "":
+		if match := extractImageURL(query); match != "" {
+			return match, nil
+		}
+
+		ref, err := findImageMessageReference(ctx, query)
+		if err != nil {
+			var userErr *messages.UserErr
+			if errors.As(err, &userErr) {
+				return "", err
+			}
+
+			return "", nil
+		}
+
+		return ref, nil
+	case att == nil:
+		return findRecentChannelImage(ctx, ctx.ChannelID(), 0), nil
+	}
+
+	return "", nil
 }
 
 func searchSauce(ctx *gumi.Context, b *bot.Bot, url string) error {
@@ -178,16 +187,24 @@ func sauceNAOEmbeds(sauces []*sengoku.Sauce) []discord.Embed {
 			fmt.Fprintf(&titleBuilder, "[%v/%v] ", index+1, l)
 		}
 
-		title := source.Title
+		title := strings.TrimSpace(source.Title)
 		if title == "" {
 			title = "No title"
 		}
 
 		titleBuilder.WriteString(title)
 
-		eb.Title(titleBuilder.String())
+		eb.Title(truncateUTF16(titleBuilder.String(), sauceMaxTitleRunes))
 		if source.Author != nil {
-			eb.AddField("Artist", messages.NamedLink(source.Author.Name, source.Author.URL))
+			name := strings.TrimSpace(source.Author.Name)
+			authorURL := strings.TrimSpace(source.Author.URL)
+			if name != "" || authorURL != "" {
+				if name == "" {
+					name = "Unknown"
+				}
+
+				eb.AddField("Artist", truncateUTF16(messages.NamedLink(name, authorURL), maxEmbedFieldValueLen))
+			}
 		}
 
 		if source.URLs != nil {
@@ -216,45 +233,53 @@ func handleURLs(source *sengoku.Sauce, eb *embeds.Builder) {
 
 	if uri, err := url.ParseRequestURI(sourceURL); err == nil {
 		eb.URL(uri.String())
-		eb.AddField("URL", uri.String())
+		eb.AddField("URL", truncateUTF16(uri.String(), maxEmbedFieldValueLen))
 	}
 
 	if len(source.URLs.ExternalURLs) == 0 {
 		return
 	}
 
+	const sep = " • "
 	var sb strings.Builder
-	uri := source.URLs.ExternalURLs[0]
+	for index, uri := range source.URLs.ExternalURLs {
+		if uri == "" {
+			continue
+		}
 
+		link := messages.NamedLink(externalLinkLabel(uri, index), uri)
+		added := len(link)
+		if sb.Len() > 0 {
+			added += len(sep)
+		}
+
+		if sb.Len()+added > sauceMaxExtLinksLen {
+			break
+		}
+
+		if sb.Len() > 0 {
+			sb.WriteString(sep)
+		}
+
+		sb.WriteString(link)
+	}
+
+	if sb.Len() > 0 {
+		eb.AddField("External links", sb.String())
+	}
+}
+
+func externalLinkLabel(uri string, index int) string {
 	switch {
 	case strings.Contains(uri, "twitter"):
-		sb.WriteString(messages.NamedLink("Twitter", uri))
+		return "Twitter"
 	case strings.Contains(uri, "danbooru"):
-		sb.WriteString(messages.NamedLink("Danbooru", uri))
+		return "Danbooru"
 	case strings.Contains(uri, "gelbooru"):
-		sb.WriteString(messages.NamedLink("Gelbooru", uri))
+		return "Gelbooru"
 	default:
-		sb.WriteString(messages.NamedLink("URL 1", uri))
+		return "URL " + strconv.Itoa(index+1)
 	}
-
-	if len(source.URLs.ExternalURLs) <= 1 {
-		return
-	}
-
-	for index, uri := range source.URLs.ExternalURLs[1:] {
-		switch {
-		case strings.Contains(uri, "twitter"):
-			sb.WriteString(messages.NamedLink(" • Twitter", uri))
-		case strings.Contains(uri, "danbooru"):
-			sb.WriteString(messages.NamedLink(" • Danbooru", uri))
-		case strings.Contains(uri, "gelbooru"):
-			sb.WriteString(messages.NamedLink(" • Gelbooru", uri))
-		default:
-			sb.WriteString(messages.NamedLink(" • URL"+" "+strconv.Itoa(index+2), uri))
-		}
-	}
-
-	eb.AddField("External links", sb.String())
 }
 
 func pixivArtworkURL(raw string) (string, bool) {
@@ -266,10 +291,70 @@ func pixivArtworkURL(raw string) (string, bool) {
 	return fmt.Sprintf("https://pixiv.net/artworks/%s", matches[1]), true
 }
 
+func extractImageURL(s string) string {
+	matches := imageRegex.FindStringSubmatch(s)
+	if len(matches) < 2 {
+		return ""
+	}
+
+	return matches[1]
+}
+
+func isHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+func embedResourceURL(res *discord.EmbedResource) string {
+	if res == nil {
+		return ""
+	}
+
+	if isHTTPURL(res.URL) {
+		return res.URL
+	}
+
+	if isHTTPURL(res.ProxyURL) {
+		return res.ProxyURL
+	}
+
+	return ""
+}
+
+func canReadChannelHistory(ctx *gumi.Context) bool {
+	if ctx.GuildID() == 0 {
+		return true
+	}
+
+	perms, err := ctx.Permissions()
+	return err == nil && perms.Has(sauceRequiredPerms)
+}
+
+func findRecentChannelImage(ctx *gumi.Context, channelID, before snowflake.ID) string {
+	if !canReadChannelHistory(ctx) {
+		return ""
+	}
+
+	if ctx.Client == nil || ctx.Client.Rest == nil {
+		return ""
+	}
+
+	msgs, err := ctx.Client.Rest.GetMessages(channelID, 0, before, 0, 5)
+	if err != nil {
+		return ""
+	}
+
+	return findImageMessages(msgs)
+}
+
 func findImage(ctx *gumi.Context, m *discord.Message, args []string) (string, error) {
 	if len(args) > 0 {
-		if imageRegex.MatchString(args[0]) {
-			return args[0], nil
+		if match := extractImageURL(args[0]); match != "" {
+			return match, nil
 		}
 
 		ref, err := findImageMessageReference(ctx, args[0])
@@ -291,24 +376,45 @@ func findImage(ctx *gumi.Context, m *discord.Message, args []string) (string, er
 		return url, nil
 	}
 
-	msgs, err := ctx.Client.Rest.GetMessages(m.ChannelID, 0, m.ID, 0, 5)
-	if err != nil {
-		return "", nil
+	return findRecentChannelImage(ctx, m.ChannelID, m.ID), nil
+}
+
+func isImageAttachment(att discord.Attachment) bool {
+	if att.URL == "" {
+		return false
 	}
 
-	return findImageMessages(msgs), nil
+	if att.ContentType != nil && strings.HasPrefix(strings.ToLower(*att.ContentType), "image/") {
+		return true
+	}
+
+	return extractImageURL(att.URL) != ""
 }
 
 func findDirectMessageImage(m *discord.Message) string {
-	if len(m.Attachments) > 0 {
-		if url := m.Attachments[0].URL; imageRegex.MatchString(url) {
-			return url
+	if m == nil {
+		return ""
+	}
+
+	if match := extractImageURL(m.Content); match != "" {
+		return match
+	}
+
+	for _, att := range m.Attachments {
+		if isImageAttachment(att) {
+			return att.URL
 		}
 	}
 
-	if len(m.Embeds) > 0 && m.Embeds[0].Image != nil {
-		if url := m.Embeds[0].Image.URL; imageRegex.MatchString(url) {
-			return url
+	for _, emb := range m.Embeds {
+		if imgURL := embedResourceURL(emb.Image); imgURL != "" {
+			return imgURL
+		}
+	}
+
+	for _, emb := range m.Embeds {
+		if thumbURL := embedResourceURL(emb.Thumbnail); thumbURL != "" {
+			return thumbURL
 		}
 	}
 
@@ -339,17 +445,9 @@ func findReferencedMessageImage(ctx *gumi.Context, m *discord.Message) string {
 }
 
 func findImageMessages(messages []discord.Message) string {
-	for _, msg := range messages {
-		f := imageRegex.FindString(msg.Content)
-		switch {
-		case f != "":
-			return f
-		case len(msg.Attachments) > 0:
-			return msg.Attachments[0].URL
-		case len(msg.Embeds) > 0:
-			if msg.Embeds[0].Image != nil {
-				return msg.Embeds[0].Image.URL
-			}
+	for i := range messages {
+		if imgURL := findDirectMessageImage(&messages[i]); imgURL != "" {
+			return imgURL
 		}
 	}
 

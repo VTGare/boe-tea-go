@@ -14,9 +14,9 @@ import (
 // settingColumns are the columns UpdateGuild writes, in settingValues
 // order.
 const settingColumns = `prefix, post_limit, tags, reactions, crosspost, skip_first_tweet, quotes,
-	nsfw_quotes, disabled_providers, repost_mode, repost_scope, repost_ttl, art_channels`
+	nsfw_quotes, disabled_providers, repost_mode, repost_scope, repost_ttl`
 
-const guildColumns = `id, ` + settingColumns + `, created_at, updated_at`
+const guildColumns = `id, ` + settingColumns + `, art_channels, created_at, updated_at`
 
 type guildStore struct {
 	pool *pgxpool.Pool
@@ -43,7 +43,7 @@ func (g *guildStore) CreateGuild(ctx context.Context, id string) (*store.Guild, 
 	}
 
 	guild := store.DefaultGuild(id)
-	args := append(append([]any{guild.ID}, settingValues(guild)...), guild.CreatedAt, guild.UpdatedAt)
+	args := append(append([]any{guild.ID}, settingValues(guild)...), guild.ArtChannels, guild.CreatedAt, guild.UpdatedAt)
 
 	_, err := g.pool.Exec(ctx, `INSERT INTO guilds (`+guildColumns+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
@@ -64,7 +64,7 @@ func (g *guildStore) UpdateGuild(ctx context.Context, guild *store.Guild) (*stor
 	args := append(append([]any{guild.ID}, settingValues(guild)...), guild.UpdatedAt)
 
 	row := g.pool.QueryRow(ctx, `UPDATE guilds SET (`+settingColumns+`, updated_at)
-		= ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		= ($2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		WHERE id = $1
 		RETURNING `+guildColumns, args...)
 
@@ -128,16 +128,11 @@ func settingValues(g *store.Guild) []any {
 		disabled = make([]string, 0)
 	}
 
-	channels := g.ArtChannels
-	if channels == nil {
-		channels = make([]string, 0)
-	}
-
 	p := g.Posting
 
 	return []any{
 		g.Prefix, p.Limit, p.Tags, p.Reactions, p.Crosspost, p.SkipFirstTweet, p.Quotes,
-		p.NSFWQuotes, disabled, string(g.Repost.Mode), string(g.Repost.Scope), g.Repost.TTL, channels,
+		p.NSFWQuotes, disabled, string(g.Repost.Mode), string(g.Repost.Scope), g.Repost.TTL,
 	}
 }
 

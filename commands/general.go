@@ -16,6 +16,38 @@ import (
 	"github.com/disgoorg/disgo/discord"
 )
 
+const (
+	maxFeedbackDescRunes = 4096
+
+	invitePermissions = discord.PermissionAddReactions |
+		discord.PermissionViewChannel |
+		discord.PermissionSendMessages |
+		discord.PermissionManageMessages |
+		discord.PermissionEmbedLinks |
+		discord.PermissionAttachFiles |
+		discord.PermissionReadMessageHistory |
+		discord.PermissionUseExternalEmojis |
+		discord.PermissionSendMessagesInThreads
+)
+
+func inviteURL() string {
+	return fmt.Sprintf(
+		"https://discord.com/oauth2/authorize?client_id=636468907049353216&permissions=%d&scope=bot%%20applications.commands",
+		invitePermissions,
+	)
+}
+
+func hasImageExtension(filename string) bool {
+	lower := strings.ToLower(filename)
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".gif", ".webp"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func generalGroup(b *bot.Bot) []*gumi.Command {
 	return []*gumi.Command{
 		{
@@ -39,8 +71,10 @@ func generalGroup(b *bot.Bot) []*gumi.Command {
 			Name:        "feedback",
 			Category:    "General",
 			Description: "Sends feedback to bot's author.",
+			Cooldown:    gumi.NewCooldown(gumi.CooldownUser, 1, 60*time.Second),
+			Defer:       true,
 			Options: []*gumi.Option{
-				gumi.String("text", "Your feedback").Require().Greedy(),
+				gumi.String("text", "Your feedback").Require().Greedy().WithLength(1, maxFeedbackDescRunes),
 				gumi.Attachment("image", "Screenshot to attach"),
 			},
 			Examples: []string{"feedback Damn your bot sucks!"},
@@ -80,9 +114,7 @@ func about(b *bot.Bot) gumi.Handler {
 
 		eb.AddField(
 			locale.InviteLink,
-			messages.ClickHere(
-				"https://discord.com/api/oauth2/authorize?client_id=636468907049353216&permissions=537259072&scope=bot",
-			),
+			messages.ClickHere(inviteURL()),
 			true,
 		)
 
@@ -119,7 +151,7 @@ func feedback(b *bot.Bot) gumi.Handler {
 			"",
 			author.EffectiveAvatarURL(),
 		).Description(
-			ctx.Options.String("text"),
+			truncateUTF16(ctx.Options.String("text"), maxFeedbackDescRunes),
 		).AddField(
 			"Author Mention",
 			author.Mention(),
@@ -145,10 +177,8 @@ func feedback(b *bot.Bot) gumi.Handler {
 			imageName = att.Filename
 		}
 
-		for _, suffix := range []string{"png", "jpg", "jpeg", "gif"} {
-			if imageURL != "" && strings.HasSuffix(imageName, suffix) {
-				eb.Image(imageURL)
-			}
+		if imageURL != "" && hasImageExtension(imageName) {
+			eb.Image(imageURL)
 		}
 
 		if err := dgoutils.SendDM(ctx.Client, dgoutils.ParseID(b.Config.Discord.AuthorID), eb.Finalize()); err != nil {

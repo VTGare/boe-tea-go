@@ -1,6 +1,8 @@
 package messages
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,4 +94,29 @@ var _ = Describe("FormatDuration", func() {
 		Entry("3 hours 10 minutes 10 seconds", 3*time.Hour+10*time.Minute+10*time.Second, "03 hours 10 minutes 10 seconds"),
 		Entry("zero", time.Duration(0), "00 seconds"),
 	)
+})
+
+var _ = Describe("Slash command error copy", func() {
+	It("references slash commands instead of bt! prefixes", func() {
+		chErr := ErrChannelNotFound(errors.New("nope"), "123")
+		Expect(chErr.Error()).To(ContainSubstring("`/feedback`"))
+		Expect(chErr.Error()).NotTo(ContainSubstring("bt!"))
+
+		sauceErr := SauceError(errors.New("boom"))
+		Expect(sauceErr.Error()).To(ContainSubstring("using `/feedback`."))
+		Expect(sauceErr.Error()).NotTo(ContainSubstring("bt!"))
+
+		settingErr := ErrUnknownUserSetting("foo")
+		Expect(settingErr.Error()).To(ContainSubstring("`/profile`"))
+		Expect(settingErr.Error()).NotTo(ContainSubstring("bt!"))
+	})
+
+	It("caps SauceNotFound descriptions within Discord's 4096-char embed limit", func() {
+		normal := SauceNotFound("https://example.com/art.png")
+		Expect(normal.Error()).To(ContainSubstring("https://ascii2d.net/search/url/https%3A%2F%2Fexample.com%2Fart.png"))
+
+		huge := SauceNotFound("https://example.com/" + strings.Repeat("a", 5000) + ".png")
+		Expect(len(huge.Error())).To(BeNumerically("<=", maxSauceNotFoundDescLen))
+		Expect(huge.Error()).To(ContainSubstring("https://ascii2d.net/"))
+	})
 })

@@ -609,7 +609,7 @@ func addBookmark(ctx context.Context, b *bot.Bot, r *events.MessageReactionAdd, 
 	}
 
 	eb.Title("💖 Successfully bookmarked an artwork").
-		Description("If you dislike direct messages disable them by running `bt!userset dm off` command").
+		Description("If you dislike direct messages, disable them by running `/profile dm off`").
 		AddField("ID", strconv.Itoa(artworkDB.ID), true).
 		AddField("URL", messages.ClickHere(artworkDB.URL), true).
 		AddField("NSFW", strconv.FormatBool(nsfw), true)
@@ -829,7 +829,7 @@ func sendBookmarkRemovedDM(ctx context.Context, b *bot.Bot, r *events.MessageRea
 
 	eb := embeds.NewBuilder()
 	eb.Title("💔 Successfully removed a bookmark.").
-		Description("If you dislike direct messages disable them by running `bt!userset dm off` command").
+		Description("If you dislike direct messages, disable them by running `/profile dm off`").
 		AddField("ID", strconv.Itoa(artworkDB.ID), true).
 		AddField("URL", messages.ClickHere(artworkDB.URL), true)
 
@@ -906,6 +906,8 @@ func emojiName(e discord.PartialEmoji) string {
 	return *e.Name
 }
 
+const unexpectedCommandError = "Something went wrong while running this command."
+
 // OnError replies to command failures and logs the rest.
 func OnError(b *bot.Bot) gumi.ErrorHandler {
 	return func(ctx *gumi.Context, err error) {
@@ -932,6 +934,7 @@ func OnError(b *bot.Bot) gumi.ErrorHandler {
 			}
 
 			b.Log.With(fields...).Error("recovered from a panic in handler")
+			replyInteractionFailure(b, ctx, unexpectedCommandError)
 		case errors.As(err, &checkErr):
 			onCheckError(b, ctx, checkErr)
 		case errors.As(err, &cooldownErr):
@@ -955,12 +958,15 @@ func OnError(b *bot.Bot) gumi.ErrorHandler {
 			}
 
 			b.Log.With("error", err, "command", name).Warn("failed to execute command due to an unexpected error")
+			replyInteractionFailure(b, ctx, unexpectedCommandError)
 		}
 	}
 }
 
 func onCheckError(b *bot.Bot, ctx *gumi.Context, err *gumi.CheckError) {
 	if err.Silent {
+		replyInteractionFailure(b, ctx, "You don't have permission to use this command.")
+
 		return
 	}
 
@@ -974,8 +980,10 @@ func onCheckError(b *bot.Bot, ctx *gumi.Context, err *gumi.CheckError) {
 		}
 
 		replyFailure(b, ctx, messages.NSFWCommand(name))
-	case "guild_only", "dm_only":
-		return
+	case "guild_only":
+		replyInteractionFailure(b, ctx, "This command can only be used in a server.")
+	case "dm_only":
+		replyInteractionFailure(b, ctx, "This command can only be used in DMs.")
 	default:
 		replyFailure(b, ctx, err.UserMessage())
 	}
@@ -986,6 +994,21 @@ func replyFailure(b *bot.Bot, ctx *gumi.Context, msg string) {
 	eb.FailureTemplate(msg)
 
 	if err := ctx.Reply(gumi.Embed(eb.Finalize())); err != nil {
+		b.Log.With("error", err).Error("failed to reply in error handler")
+	}
+}
+
+// replyInteractionFailure finishes a slash interaction that would otherwise
+// stay stuck on "thinking..." or fail with "The application did not respond".
+func replyInteractionFailure(b *bot.Bot, ctx *gumi.Context, msg string) {
+	if !ctx.IsInteraction() {
+		return
+	}
+
+	eb := embeds.NewBuilder()
+	eb.FailureTemplate(msg)
+
+	if err := ctx.Reply(gumi.Embed(eb.Finalize()).Private()); err != nil {
 		b.Log.With("error", err).Error("failed to reply in error handler")
 	}
 }
@@ -1090,6 +1113,7 @@ func onArtworkError(b *bot.Bot, ctx *gumi.Context, err *artworks.Error) {
 		}
 
 		b.Log.With("error", err, "command", name).Warn("failed to execute command due to an unexpected error")
+		replyInteractionFailure(b, ctx, unexpectedCommandError)
 
 		return
 	}

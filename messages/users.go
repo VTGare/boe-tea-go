@@ -124,7 +124,7 @@ func ErrUserNoBookmarks(id string) error {
 
 func ErrUnknownUserSetting(setting string) error {
 	return newUserError(fmt.Sprintf(
-		"Unknown setting: `%v`. Please use `bt!profile` to see existing settings.", setting,
+		"Unknown setting: `%v`. Please use `/profile` to see existing settings.", setting,
 	))
 }
 

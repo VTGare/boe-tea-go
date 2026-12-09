@@ -83,8 +83,31 @@ var _ = Describe("Guilds", func() {
 		Expect(afterDel.ArtChannels).To(HaveLen(2))
 
 		g.Prefix = "zz!"
-		_, err = testStore.UpdateGuild(ctx, g)
+		updated, err := testStore.UpdateGuild(ctx, g)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(updated.Prefix).To(Equal("zz!"))
+		Expect(updated.ArtChannels).To(Equal([]string{"c2", "c3"}))
+	})
+
+	It("preserves art channels when UpdateGuild is called with a stale guild", func() {
+		stale, err := testStore.CreateGuild(ctx, "g-stale-ch")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.AddArtChannels(ctx, stale.ID, []string{"c1", "c2"})
+		Expect(err).NotTo(HaveOccurred())
+
+		stale.Prefix = "!!"
+		stale.ArtChannels = []string{"stale-only"}
+
+		updated, err := testStore.UpdateGuild(ctx, stale)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(updated.Prefix).To(Equal("!!"))
+		Expect(updated.ArtChannels).To(Equal([]string{"c1", "c2"}))
+
+		loaded, err := testStore.Guild(ctx, stale.ID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(loaded.Prefix).To(Equal("!!"))
+		Expect(loaded.ArtChannels).To(Equal([]string{"c1", "c2"}))
 	})
 
 	It("accepts an empty art channel add on a guild with no channels", func() {
@@ -224,6 +247,68 @@ var _ = Describe("Users and crossposts", func() {
 		Expect(updated.Groups).To(HaveLen(1))
 		Expect(updated.Groups[0].Name).To(Equal("main"))
 		Expect(updated.Groups[0].Children).To(Equal([]string{"c1"}))
+	})
+
+	It("reports ErrGroupAlreadyExists for duplicate groups, pairs, and renames", func() {
+		_, err := testStore.User(ctx, "u-group-dup")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.CreateCrosspostGroup(ctx, "u-group-dup", &store.Group{Name: "g1", Parent: "p1"})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.CreateCrosspostGroup(ctx, "u-group-dup", &store.Group{Name: "g1", Parent: "p2"})
+		Expect(err).To(MatchError(store.ErrGroupAlreadyExists))
+
+		_, err = testStore.CreateCrosspostPair(ctx, "u-group-dup", &store.Group{Name: "g1", Children: []string{"c1", "c2"}})
+		Expect(err).To(MatchError(store.ErrGroupAlreadyExists))
+
+		_, err = testStore.CreateCrosspostPair(ctx, "u-group-dup", &store.Group{Name: "pair1", Children: []string{"c1", "c2"}})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.CreateCrosspostPair(ctx, "u-group-dup", &store.Group{Name: "pair1", Children: []string{"c3", "c4"}})
+		Expect(err).To(MatchError(store.ErrGroupAlreadyExists))
+
+		_, err = testStore.RenameCrosspostGroup(ctx, "u-group-dup", "g1", "pair1")
+		Expect(err).To(MatchError(store.ErrGroupAlreadyExists))
+	})
+
+	It("reports ErrGroupNotFound when deleting, renaming, or re-parenting a missing group", func() {
+		_, err := testStore.User(ctx, "u-group-missing")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.DeleteCrosspostGroup(ctx, "u-group-missing", "missing")
+		Expect(err).To(MatchError(store.ErrGroupNotFound))
+
+		_, err = testStore.RenameCrosspostGroup(ctx, "u-group-missing", "missing", "renamed")
+		Expect(err).To(MatchError(store.ErrGroupNotFound))
+
+		_, err = testStore.EditCrosspostParent(ctx, "u-group-missing", "missing", "p2")
+		Expect(err).To(MatchError(store.ErrGroupNotFound))
+
+		_, err = testStore.AddCrosspostChannel(ctx, "u-group-missing", "missing", "c1")
+		Expect(err).To(MatchError(store.ErrGroupNotFound))
+
+		_, err = testStore.DeleteCrosspostChannel(ctx, "u-group-missing", "missing", "c1")
+		Expect(err).To(MatchError(store.ErrGroupNotFound))
+	})
+
+	It("adds an existing crosspost channel idempotently and rejects missing users on delete", func() {
+		_, err := testStore.User(ctx, "u-ch-idem")
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.CreateCrosspostGroup(ctx, "u-ch-idem", &store.Group{Name: "g", Parent: "p"})
+		Expect(err).NotTo(HaveOccurred())
+
+		first, err := testStore.AddCrosspostChannel(ctx, "u-ch-idem", "g", "c1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(first.Groups[0].Children).To(Equal([]string{"c1"}))
+
+		again, err := testStore.AddCrosspostChannel(ctx, "u-ch-idem", "g", "c1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(again.Groups[0].Children).To(Equal([]string{"c1"}))
+
+		_, err = testStore.DeleteCrosspostChannel(ctx, "u-nobody", "g", "c1")
+		Expect(err).To(MatchError(store.ErrUserNotFound))
 	})
 })
 
@@ -475,6 +560,103 @@ var _ = Describe("Bookmarks", func() {
 		Expect(asc[0].ArtworkID).To(Equal(artIDs[0]))
 		Expect(asc[1].ArtworkID).To(Equal(artIDs[1]))
 		Expect(asc[2].ArtworkID).To(Equal(artIDs[2]))
+	})
+
+	It("excludes orphaned bookmarks from ListBookmarks and CountBookmarks", func() {
+		art, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title: "Alive", Author: "Artist",
+			URL: "https://example.com/bm-alive",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		added, err := testStore.AddBookmark(ctx, &store.Bookmark{UserID: "bm-orphan", ArtworkID: art.ID})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(added).To(BeTrue())
+
+		orphanAdded, err := testStore.AddBookmark(ctx, &store.Bookmark{UserID: "bm-orphan", ArtworkID: 999999})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(orphanAdded).To(BeTrue())
+
+		count, err := testStore.CountBookmarks(ctx, "bm-orphan")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(count).To(BeEquivalentTo(1))
+
+		listed, err := testStore.ListBookmarks(ctx, "bm-orphan", store.BookmarkFilterAll, store.Descending)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(listed).To(HaveLen(1))
+		Expect(listed[0].ArtworkID).To(Equal(art.ID))
+	})
+
+	It("filters ListBookmarks by bookmark creation time and sorts by artwork popularity", func() {
+		a1, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title: "One", Author: "A", URL: "https://example.com/bm-sort-1",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		a2, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title: "Two", Author: "A", URL: "https://example.com/bm-sort-2",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		a3, err := testStore.CreateArtwork(ctx, &store.Artwork{
+			Title: "Three", Author: "A", URL: "https://example.com/bm-sort-3",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		// Give a1=1, a2=3, a3=2 favourites and distinct bookmark timestamps.
+		_, err = testStore.AddBookmark(ctx, &store.Bookmark{
+			UserID: "bm-sort", ArtworkID: a1.ID, NSFW: false, CreatedAt: now.Add(-48 * time.Hour),
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.AddBookmark(ctx, &store.Bookmark{
+			UserID: "bm-sort", ArtworkID: a2.ID, NSFW: true, CreatedAt: now.Add(-2 * time.Hour),
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = testStore.AddBookmark(ctx, &store.Bookmark{
+			UserID: "bm-sort", ArtworkID: a3.ID, NSFW: false, CreatedAt: now.Add(-1 * time.Hour),
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		for _, u := range []string{"other-1", "other-2"} {
+			_, err = testStore.AddBookmark(ctx, &store.Bookmark{UserID: u, ArtworkID: a2.ID})
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		_, err = testStore.AddBookmark(ctx, &store.Bookmark{UserID: "other-1", ArtworkID: a3.ID})
+		Expect(err).NotTo(HaveOccurred())
+
+		byPopDesc, err := testStore.ListBookmarks(ctx, "bm-sort", store.BookmarkFilterAll, store.Descending, store.BookmarkListOptions{
+			Sort: store.ByPopularity,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(byPopDesc).To(HaveLen(3))
+		Expect([]int{byPopDesc[0].ArtworkID, byPopDesc[1].ArtworkID, byPopDesc[2].ArtworkID}).To(Equal([]int{a2.ID, a3.ID, a1.ID}))
+
+		byPopAsc, err := testStore.ListBookmarks(ctx, "bm-sort", store.BookmarkFilterAll, store.Ascending, store.BookmarkListOptions{
+			Sort: store.ByPopularity,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(byPopAsc).To(HaveLen(3))
+		Expect([]int{byPopAsc[0].ArtworkID, byPopAsc[1].ArtworkID, byPopAsc[2].ArtworkID}).To(Equal([]int{a1.ID, a3.ID, a2.ID}))
+
+		recent, err := testStore.ListBookmarks(ctx, "bm-sort", store.BookmarkFilterAll, store.Descending, store.BookmarkListOptions{
+			Time: 24 * time.Hour,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recent).To(HaveLen(2))
+		Expect([]int{recent[0].ArtworkID, recent[1].ArtworkID}).To(Equal([]int{a3.ID, a2.ID}))
+
+		recentSafe, err := testStore.ListBookmarks(ctx, "bm-sort", store.BookmarkFilterSafe, store.Descending, store.BookmarkListOptions{
+			Time: 24 * time.Hour,
+			Sort: store.ByPopularity,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(recentSafe).To(HaveLen(1))
+		Expect(recentSafe[0].ArtworkID).To(Equal(a3.ID))
 	})
 })
 
