@@ -259,14 +259,14 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 	})
 
 	Describe("/groups create", func() {
-		It("rejects a parent channel the invoker cannot post in", func() {
+		It("allows a read-only parent channel the invoker cannot post in", func() {
 			runSub("groups", "create",
 				gumitest.String("name", "g1"),
 				gumitest.Channel("parent", deniedChanID),
 			)
 
-			Expect(lastErr).To(Equal(messages.ErrCrosspostAccessDenied(deniedChanID.String())))
-			Expect(st.createdGroups).To(BeEmpty())
+			Expect(lastErr).NotTo(HaveOccurred())
+			Expect(st.createdGroups).To(HaveLen(1))
 		})
 
 		It("allows a parent channel the invoker can post in", func() {
@@ -292,25 +292,15 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 			Expect(st.createdPairs).To(BeEmpty())
 		})
 
-		It("rejects pairing an NSFW channel with an SFW channel in either order", func() {
+		It("allows pairing an NSFW channel with an SFW channel", func() {
 			runSub("groups", "pair",
 				gumitest.String("name", "p1"),
 				gumitest.Channel("first", nsfwChanA),
 				gumitest.Channel("second", sfwChanA),
 			)
 
-			Expect(lastErr).To(Equal(messages.ErrCrosspostNSFWToSFW(nsfwChanA.String(), sfwChanA.String())))
-			Expect(st.createdPairs).To(BeEmpty())
-
-			lastErr = nil
-			runSub("groups", "pair",
-				gumitest.String("name", "p2"),
-				gumitest.Channel("first", sfwChanA),
-				gumitest.Channel("second", nsfwChanA),
-			)
-
-			Expect(lastErr).To(Equal(messages.ErrCrosspostNSFWToSFW(nsfwChanA.String(), sfwChanA.String())))
-			Expect(st.createdPairs).To(BeEmpty())
+			Expect(lastErr).NotTo(HaveOccurred())
+			Expect(st.createdPairs).To(HaveLen(1))
 		})
 
 		It("allows pairing two NSFW channels or two SFW channels", func() {
@@ -338,7 +328,7 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 			Expect(st.addedChannels).To(BeEmpty())
 		})
 
-		It("rejects adding an SFW child to an NSFW parent without adding any channel", func() {
+		It("allows adding an SFW child to an NSFW parent", func() {
 			st.user.Groups = []*store.Group{{Name: "nsfw", Parent: nsfwChanA.String()}}
 
 			runSub("groups", "add",
@@ -346,25 +336,13 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 				gumitest.String("channels", nsfwChanB.String()+" "+sfwChanA.String()),
 			)
 
-			Expect(lastErr).To(Equal(messages.ErrCrosspostNSFWToSFW(nsfwChanA.String(), sfwChanA.String())))
-			Expect(st.addedChannels).To(BeEmpty())
-		})
-
-		It("allows adding an NSFW child to an NSFW parent", func() {
-			st.user.Groups = []*store.Group{{Name: "nsfw", Parent: nsfwChanA.String()}}
-
-			runSub("groups", "add",
-				gumitest.String("group", "nsfw"),
-				gumitest.String("channels", nsfwChanB.String()),
-			)
-
 			Expect(lastErr).NotTo(HaveOccurred())
-			Expect(st.addedChannels).To(Equal([]string{nsfwChanB.String()}))
+			Expect(st.addedChannels).To(Equal([]string{nsfwChanB.String(), sfwChanA.String()}))
 		})
 	})
 
 	Describe("/groups parent", func() {
-		It("rejects switching parent to a channel the invoker cannot post in", func() {
+		It("allows switching parent to a read-only channel", func() {
 			st.user.Groups = []*store.Group{{Name: "g1", Parent: sfwChanA.String(), Children: []string{sfwChanB.String()}}}
 
 			runSub("groups", "parent",
@@ -372,24 +350,12 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 				gumitest.Channel("parent", deniedChanID),
 			)
 
-			Expect(lastErr).To(Equal(messages.ErrCrosspostAccessDenied(deniedChanID.String())))
-			Expect(st.editedParents).To(BeEmpty())
+			Expect(lastErr).NotTo(HaveOccurred())
+			Expect(st.editedParents).To(Equal([]string{deniedChanID.String()}))
 		})
 
-		It("rejects switching parent to NSFW when an existing child is SFW", func() {
+		It("allows switching parent to NSFW when an existing child is SFW", func() {
 			st.user.Groups = []*store.Group{{Name: "g1", Parent: sfwChanA.String(), Children: []string{sfwChanB.String()}}}
-
-			runSub("groups", "parent",
-				gumitest.String("group", "g1"),
-				gumitest.Channel("parent", nsfwChanA),
-			)
-
-			Expect(lastErr).To(Equal(messages.ErrCrosspostNSFWToSFW(nsfwChanA.String(), sfwChanB.String())))
-			Expect(st.editedParents).To(BeEmpty())
-		})
-
-		It("allows switching parent to NSFW when all existing children are NSFW", func() {
-			st.user.Groups = []*store.Group{{Name: "g1", Parent: sfwChanA.String(), Children: []string{nsfwChanB.String()}}}
 
 			runSub("groups", "parent",
 				gumitest.String("group", "g1"),
@@ -415,7 +381,7 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 			Expect(st.createdGroups).To(BeEmpty())
 		})
 
-		It("rejects a parent channel or inherited child the invoker cannot post in", func() {
+		It("allows a read-only parent but rejects an inherited child the invoker cannot post in", func() {
 			st.user.Groups = []*store.Group{{Name: "g1", Parent: sfwChanA.String(), Children: []string{sfwChanB.String()}}}
 
 			runSub("groups", "copy",
@@ -424,10 +390,11 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 				gumitest.Channel("parent", deniedChanID),
 			)
 
-			Expect(lastErr).To(Equal(messages.ErrCrosspostAccessDenied(deniedChanID.String())))
-			Expect(st.createdGroups).To(BeEmpty())
+			Expect(lastErr).NotTo(HaveOccurred())
+			Expect(st.createdGroups).To(HaveLen(1))
 
 			lastErr = nil
+			st.createdGroups = nil
 			st.user.Groups = []*store.Group{{Name: "g1", Parent: sfwChanA.String(), Children: []string{deniedChanID.String()}}}
 
 			runSub("groups", "copy",
@@ -440,26 +407,13 @@ var _ = Describe("Crosspost group commands and /bookmarks remove", func() {
 			Expect(st.createdGroups).To(BeEmpty())
 		})
 
-		It("rejects copying to an NSFW parent when an inherited child is SFW", func() {
+		It("allows copying to an NSFW parent when an inherited child is SFW", func() {
 			st.user.Groups = []*store.Group{{Name: "g1", Parent: sfwChanA.String(), Children: []string{sfwChanB.String()}}}
 
 			runSub("groups", "copy",
 				gumitest.String("from", "g1"),
 				gumitest.String("to", "g2"),
 				gumitest.Channel("parent", nsfwChanA),
-			)
-
-			Expect(lastErr).To(Equal(messages.ErrCrosspostNSFWToSFW(nsfwChanA.String(), sfwChanB.String())))
-			Expect(st.createdGroups).To(BeEmpty())
-		})
-
-		It("allows copying when parent and children are permitted and NSFW-safe", func() {
-			st.user.Groups = []*store.Group{{Name: "g1", Parent: nsfwChanA.String(), Children: []string{nsfwChanB.String()}}}
-
-			runSub("groups", "copy",
-				gumitest.String("from", "g1"),
-				gumitest.String("to", "g2"),
-				gumitest.Channel("parent", sfwChanA),
 			)
 
 			Expect(lastErr).NotTo(HaveOccurred())

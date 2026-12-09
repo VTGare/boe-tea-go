@@ -720,7 +720,7 @@ type crossSlot struct {
 	err   error
 }
 
-func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID, groupName string, channelID snowflake.ID, sourceNSFW bool) crossSlot {
+func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID, groupName string, channelID snowflake.ID) crossSlot {
 	log := r.log.With(
 		"user_id", userID,
 		"group", groupName,
@@ -753,12 +753,6 @@ func (r *Poster) crosspostOne(ctx context.Context, run Post, userID snowflake.ID
 
 	if !r.deps.Sender.CanMemberPost(ctx, channelID, userID) {
 		log.Debug("skipping crosspost, member cannot post in target channel")
-
-		return crossSlot{}
-	}
-
-	if sourceNSFW && !r.deps.Sender.ChannelNSFW(ctx, channelID) {
-		log.Debug("skipping crosspost from NSFW channel to SFW channel")
 
 		return crossSlot{}
 	}

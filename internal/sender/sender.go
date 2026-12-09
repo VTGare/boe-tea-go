@@ -42,9 +42,6 @@ type Sender interface {
 	// CanMemberPost reports whether a user can view and post in a channel.
 	CanMemberPost(ctx context.Context, channelID, userID snowflake.ID) bool
 
-	// ChannelNSFW reports whether a channel is marked NSFW.
-	ChannelNSFW(ctx context.Context, channelID snowflake.ID) bool
-
 	// Expire schedules a message for deletion after the given
 	// duration, defaulting to 15 seconds.
 	Expire(message *discord.Message, after ...time.Duration)

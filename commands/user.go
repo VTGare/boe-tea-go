@@ -392,13 +392,8 @@ func newGroup(b *bot.Bot) gumi.Handler {
 
 		name := ctx.Options.String("name")
 		parent := ctx.Options.ID("parent").String()
-		parentCh, err := channelByID(ctx.Client, parent)
-		if err != nil {
+		if _, err := channelByID(ctx.Client, parent); err != nil {
 			return messages.ErrChannelNotFound(err, parent)
-		}
-
-		if err := authorizeCrosspostChannel(ctx, b, parentCh); err != nil {
-			return err
 		}
 
 		if _, ok := user.FindGroupByName(name); ok {
@@ -451,8 +446,7 @@ func newPair(b *bot.Bot) gumi.Handler {
 			return messages.ErrGroupAlreadyExists(name)
 		}
 
-		nsfw := make([]bool, len(children))
-		for i, child := range children {
+		for _, child := range children {
 			ch, err := channelByID(ctx.Client, child)
 			if err != nil {
 				return messages.ErrChannelNotFound(err, child)
@@ -469,16 +463,6 @@ func newPair(b *bot.Bot) gumi.Handler {
 			if _, ok := user.FindGroup(child); ok {
 				return messages.ErrNewPair(name, children)
 			}
-
-			nsfw[i] = isNSFWChannel(ctx, ch)
-		}
-
-		if nsfw[0] && !nsfw[1] {
-			return messages.ErrCrosspostNSFWToSFW(children[0], children[1])
-		}
-
-		if nsfw[1] && !nsfw[0] {
-			return messages.ErrCrosspostNSFWToSFW(children[1], children[0])
 		}
 
 		slices.Sort(children)
@@ -550,11 +534,6 @@ func push(b *bot.Bot) gumi.Handler {
 			return messages.ErrUserPairFail(name)
 		}
 
-		parentNSFW := false
-		if parentCh, err := channelByID(ctx.Client, group.Parent); err == nil {
-			parentNSFW = isNSFWChannel(ctx, parentCh)
-		}
-
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 15*time.Second)
 		defer cancel()
 
@@ -574,10 +553,6 @@ func push(b *bot.Bot) gumi.Handler {
 
 			if err := authorizeCrosspostChannel(ctx, b, ch); err != nil {
 				return err
-			}
-
-			if parentNSFW && !isNSFWChannel(ctx, ch) {
-				return messages.ErrCrosspostNSFWToSFW(group.Parent, channelID)
 			}
 
 			if group.Parent == channelID {
@@ -686,13 +661,8 @@ func editParent(b *bot.Bot) gumi.Handler {
 		}
 
 		dest := ctx.Options.ID("parent").String()
-		destCh, err := channelByID(ctx.Client, dest)
-		if err != nil {
+		if _, err := channelByID(ctx.Client, dest); err != nil {
 			return messages.ErrChannelNotFound(err, dest)
-		}
-
-		if err := authorizeCrosspostChannel(ctx, b, destCh); err != nil {
-			return err
 		}
 
 		if group.IsPair {
@@ -705,15 +675,6 @@ func editParent(b *bot.Bot) gumi.Handler {
 
 		if slices.Contains(group.Children, dest) {
 			return messages.ErrUserEditParentFail(group.Parent, dest)
-		}
-
-		if isNSFWChannel(ctx, destCh) {
-			for _, childID := range group.Children {
-				childCh, err := channelByID(ctx.Client, childID)
-				if err != nil || !isNSFWChannel(ctx, childCh) {
-					return messages.ErrCrosspostNSFWToSFW(dest, childID)
-				}
-			}
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx.Context(), 15*time.Second)
@@ -799,13 +760,8 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 		}
 
 		parent := ctx.Options.ID("parent").String()
-		parentCh, err := channelByID(ctx.Client, parent)
-		if err != nil {
+		if _, err := channelByID(ctx.Client, parent); err != nil {
 			return messages.ErrChannelNotFound(err, parent)
-		}
-
-		if err := authorizeCrosspostChannel(ctx, b, parentCh); err != nil {
-			return err
 		}
 
 		if _, ok := user.FindGroup(parent); ok {
@@ -816,7 +772,6 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 			return s != parent
 		})
 
-		parentNSFW := isNSFWChannel(ctx, parentCh)
 		for _, childID := range children {
 			childCh, err := channelByID(ctx.Client, childID)
 			if err != nil {
@@ -825,10 +780,6 @@ func copyGroup(b *bot.Bot) gumi.Handler {
 
 			if err := authorizeCrosspostChannel(ctx, b, childCh); err != nil {
 				return err
-			}
-
-			if parentNSFW && !isNSFWChannel(ctx, childCh) {
-				return messages.ErrCrosspostNSFWToSFW(parent, childID)
 			}
 		}
 

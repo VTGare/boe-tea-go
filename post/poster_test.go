@@ -587,7 +587,6 @@ var _ = Describe("Crossposting", func() {
 		Expect(deps.guilds.guildCalls()).To(Equal(0))
 		Expect(recSender.ComplexSent()).To(BeEmpty())
 		Expect(recSender.permChecks()).To(BeEmpty())
-		Expect(recSender.nsfwChecks()).To(Equal(0))
 	})
 
 	It("delivers and finalizes when caller ctx expires right after fetch", func() {
@@ -701,38 +700,6 @@ var _ = Describe("Crossposting", func() {
 		Expect(sent).To(BeEmpty())
 		Expect(deps.fake.Complex).To(BeEmpty())
 		Expect(deps.users.deletions()).To(BeEmpty())
-	})
-
-	It("skips NSFW source to SFW target but allows NSFW to NSFW and SFW to any target", func() {
-		provider := &stubProvider{
-			ids:  map[string]string{"https://example.com/a": "a"},
-			arts: map[string]*stubArtwork{"a": {id: "a", images: 1}},
-		}
-
-		deps.match = matchProvider(provider)
-		deps.guilds.guild = &store.Guild{ID: crossGuildID.String(), Posting: store.Posting{Limit: 10, Crosspost: true}}
-		deps.fake.NSFWChannels = map[snowflake.ID]bool{
-			testChannelID: true,
-			pairChannel:   true,
-		}
-
-		// NSFW source -> SFW crossChannel (skipped) + NSFW pairChannel (sent).
-		sent, err := poster.Crosspost(context.Background(), newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel, pairChannel))
-
-		Expect(err).NotTo(HaveOccurred())
-		Expect(sent).To(HaveLen(1))
-		Expect(deps.fake.Complex).To(HaveLen(1))
-		Expect(deps.fake.Complex[0].ChannelID).To(Equal(pairChannel))
-
-		// SFW source -> both SFW crossChannel and NSFW pairChannel are allowed.
-		deps.fake.Complex = nil
-		deps.fake.NSFWChannels[testChannelID] = false
-
-		sent, err = poster.Crosspost(context.Background(), newTestRun("https://example.com/a"), testAuthorID, crosspostGroup(crossChannel, pairChannel))
-
-		Expect(err).NotTo(HaveOccurred())
-		Expect(sent).To(HaveLen(2))
-		Expect(deps.fake.Complex).To(HaveLen(2))
 	})
 })
 
@@ -1574,7 +1541,6 @@ type permRecordingSender struct {
 	mu           sync.Mutex
 	checks       []permCheck
 	deniedByChan map[snowflake.ID]discord.Permissions
-	nsfwCalls    int
 }
 
 func (s *permRecordingSender) HasChannelPerms(ctx context.Context, guildID, channelID snowflake.ID, perms discord.Permissions) (bool, error) {
@@ -1590,26 +1556,11 @@ func (s *permRecordingSender) HasChannelPerms(ctx context.Context, guildID, chan
 	return s.FakeSender.HasChannelPerms(ctx, guildID, channelID, perms)
 }
 
-func (s *permRecordingSender) ChannelNSFW(ctx context.Context, channelID snowflake.ID) bool {
-	s.mu.Lock()
-	s.nsfwCalls++
-	s.mu.Unlock()
-
-	return s.FakeSender.ChannelNSFW(ctx, channelID)
-}
-
 func (s *permRecordingSender) permChecks() []permCheck {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return append([]permCheck(nil), s.checks...)
-}
-
-func (s *permRecordingSender) nsfwChecks() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.nsfwCalls
 }
 
 type ctxCheckingSender struct {

@@ -208,7 +208,6 @@ func (r *Poster) Crosspost(ctx context.Context, run Post, userID snowflake.ID, g
 		return slices.Contains(run.ExcludedChannels, channelID) || (group.IsPair && channelID == run.ChannelID)
 	})
 
-	sourceNSFW := r.deps.Sender.ChannelNSFW(ctx, run.ChannelID)
 	slots := make([]crossSlot, len(children))
 
 	g, ctx := errgroup.WithContext(ctx)
@@ -216,7 +215,7 @@ func (r *Poster) Crosspost(ctx context.Context, run Post, userID snowflake.ID, g
 
 	for i := range children {
 		g.Go(func() error {
-			slots[i] = r.crosspostOne(ctx, run, userID, group.Name, children[i], sourceNSFW)
+			slots[i] = r.crosspostOne(ctx, run, userID, group.Name, children[i])
 
 			return nil
 		})

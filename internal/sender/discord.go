@@ -272,53 +272,6 @@ func (d *DiscordSender) CanMemberPost(ctx context.Context, channelID, userID sno
 	return true
 }
 
-func (d *DiscordSender) ChannelNSFW(ctx context.Context, channelID snowflake.ID) bool {
-	if d.client == nil || channelID == 0 {
-		return false
-	}
-
-	ctx, cancel := d.linkCtx(ctx)
-	defer cancel()
-
-	ch, err := d.fetchChannel(ctx, channelID)
-	if err != nil {
-		return false
-	}
-
-	if th, isThread := asGuildThread(ch); isThread {
-		if th == nil {
-			return false
-		}
-
-		parentID := th.ParentID()
-		if parentID == nil || *parentID == 0 {
-			return false
-		}
-
-		parent, err := d.fetchChannel(ctx, *parentID)
-		if err != nil {
-			return false
-		}
-
-		ch = parent
-	}
-
-	switch c := ch.(type) {
-	case discord.GuildMessageChannel:
-		return c.NSFW()
-	case discord.GuildForumChannel:
-		return c.NSFW
-	case *discord.GuildForumChannel:
-		return c != nil && c.NSFW
-	case discord.GuildMediaChannel:
-		return c.NSFW
-	case *discord.GuildMediaChannel:
-		return c != nil && c.NSFW
-	default:
-		return false
-	}
-}
-
 func (d *DiscordSender) fetchChannel(ctx context.Context, channelID snowflake.ID) (discord.Channel, error) {
 	if d.client == nil {
 		return nil, errors.New("missing discord client")

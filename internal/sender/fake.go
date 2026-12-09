@@ -71,9 +71,6 @@ type FakeSender struct {
 	// DeniedPost blocks CanMemberPost for specific (channel, user) pairs.
 	DeniedPost map[ChannelMemberKey]bool
 
-	// NSFWChannels marks channels as NSFW for ChannelNSFW lookups.
-	NSFWChannels map[snowflake.ID]bool
-
 	SendErr        error
 	DeleteErr      error
 	DeleteErrByMsg map[snowflake.ID]error
@@ -224,13 +221,6 @@ func (f *FakeSender) CanMemberPost(_ context.Context, channelID, userID snowflak
 	}
 
 	return true
-}
-
-func (f *FakeSender) ChannelNSFW(_ context.Context, channelID snowflake.ID) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return f.NSFWChannels[channelID]
 }
 
 func (f *FakeSender) Expire(message *discord.Message, _ ...time.Duration) {
