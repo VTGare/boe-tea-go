@@ -61,34 +61,35 @@ type Video struct {
 
 func New() artworks.Provider {
 	return &Twitter{
-		providers: []artworks.Provider{newFxTwitter()},
+		providers: []artworks.Provider{newFxTwitter(), newVxTwitter()},
 		regex:     regexp.MustCompile(`(?i)^(?:www\.|mobile\.)?(?:(?:fix(?:up|v))?x|(?:[fv]x)?twitter)\.com$`),
 	}
 }
 
 func (t *Twitter) Find(ctx context.Context, id string) (artworks.Artwork, error) {
 	return artworks.WrapError(t, func() (artworks.Artwork, error) {
-		var (
-			artwork artworks.Artwork
-			errs    []error
-		)
+		var errs []error
 
 		for _, provider := range t.providers {
-			var err error
-			artwork, err = provider.Find(ctx, id)
-			if errors.Is(err, ErrTweetNotFound) || errors.Is(err, ErrPrivateAccount) {
+			artwork, err := provider.Find(ctx, id)
+			if err == nil {
+				return artwork, nil
+			}
+
+			if ctx.Err() != nil || errors.Is(err, ErrPrivateAccount) {
 				return nil, err
 			}
 
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-
-			return artwork, nil
+			// Keep trying fallback providers on 404 because upstream proxies
+			// report age-gated or NSFW lookup failures as not found.
+			errs = append(errs, err)
 		}
 
-		return &Artwork{}, errors.Join(errs...)
+		if len(errs) == 0 {
+			return nil, ErrTweetNotFound
+		}
+
+		return nil, errors.Join(errs...)
 	})
 }
 

@@ -78,11 +78,15 @@ func newFxTwitter() artworks.Provider {
 	}
 }
 
+func (fxt *fxTwitter) pickVariant(ctx context.Context, fallback string, variants []fxVideoVariant) (string, error) {
+	return pickVariant(ctx, fxt.client, fallback, variants)
+}
+
 // pickVariant picks the highest-bitrate mp4 under maxVideoBytes, checking
 // sizes with HEAD requests. When sizes cannot be determined, it picks the
 // lowest-bitrate unknown candidate and lets the download cap enforce the limit.
 // It returns "" only when every candidate is known to exceed maxVideoBytes.
-func (fxt *fxTwitter) pickVariant(ctx context.Context, fallback string, variants []fxVideoVariant) (string, error) {
+func pickVariant(ctx context.Context, client *http.Client, fallback string, variants []fxVideoVariant) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -91,7 +95,7 @@ func (fxt *fxTwitter) pickVariant(ctx context.Context, fallback string, variants
 
 	lowestUnknown := ""
 	for _, m := range slices.Backward(mp4) {
-		size, err := fxt.contentLength(ctx, m.URL)
+		size, err := contentLength(ctx, client, m.URL)
 		if err != nil {
 			if isContextErr(ctx, err) {
 				return "", err
@@ -123,7 +127,7 @@ func (fxt *fxTwitter) pickVariant(ctx context.Context, fallback string, variants
 		return "", nil
 	}
 
-	size, err := fxt.contentLength(ctx, fallback)
+	size, err := contentLength(ctx, client, fallback)
 	if err != nil {
 		if isContextErr(ctx, err) {
 			return "", err
@@ -168,13 +172,13 @@ func mp4Variants(variants []fxVideoVariant) []fxVideoVariant {
 	return mp4
 }
 
-func (fxt *fxTwitter) contentLength(ctx context.Context, rawURL string) (int64, error) {
+func contentLength(ctx context.Context, client *http.Client, rawURL string) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return 0, err
 	}
 
-	resp, err := fxt.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -185,6 +189,12 @@ func (fxt *fxTwitter) contentLength(ctx context.Context, rawURL string) (int64, 
 	}
 
 	return resp.ContentLength, nil
+}
+
+func isAIGeneratedText(content string) bool {
+	return artworks.IsAIGenerated(arrays.Map(strings.Fields(content), func(s string) string {
+		return nonAlphanumericRegex.ReplaceAllString(s, "")
+	})...)
 }
 
 func (fxt *fxTwitter) Find(ctx context.Context, id string) (artworks.Artwork, error) {
@@ -209,9 +219,9 @@ func (fxt *fxTwitter) Find(ctx context.Context, id string) (artworks.Artwork, er
 	case http.StatusOK:
 		break
 	case http.StatusNotFound:
-		return nil, ErrTweetNotFound
+		return nil, fmt.Errorf("fxtwitter: %w", ErrTweetNotFound)
 	default:
-		return nil, fmt.Errorf("unexpected response status: %v", resp.Status)
+		return nil, fmt.Errorf("fxtwitter: unexpected response status: %v", resp.Status)
 	}
 
 	fxArtwork := &fxTwitterResponse{}
@@ -267,9 +277,7 @@ func (fxt *fxTwitter) Find(ctx context.Context, id string) (artworks.Artwork, er
 		NSFW:      true,
 	}
 
-	artwork.AIGenerated = artworks.IsAIGenerated(arrays.Map(strings.Fields(artwork.Content), func(s string) string {
-		return nonAlphanumericRegex.ReplaceAllString(s, "")
-	})...)
+	artwork.AIGenerated = isAIGeneratedText(artwork.Content)
 
 	return artwork, nil
 }
